@@ -17,7 +17,7 @@ use std::{
 /// Folder the library is scanned from.
 pub const AUDIOBOOK_ROOT: &str = "/sdcard/Audiobooks";
 /// Listening positions, one line per title (FAT 8.3 name).
-pub const AUDIOBOOK_POSITIONS_PATH: &str = "/sdcard/AudiobooksPOS.TXT";
+pub const AUDIOBOOK_POSITIONS_PATH: &str = "/sdcard/System/AUDIOPOS.TXT";
 /// Titles whose position is remembered; the least recently played go first.
 pub const AUDIOBOOK_POSITIONS_MAX: usize = 200;
 /// Bytes read from the start of a track to find its first frame and VBR

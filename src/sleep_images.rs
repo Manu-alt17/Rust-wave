@@ -22,7 +22,7 @@ pub const SLEEP_IMAGE_DIRECTORY: &str = "/sdcard/Wallpapers";
 /// than in RAM. Kept outside the SLEEP directory so it is never a candidate.
 /// It is also the image the "fixed" sleep screen keeps showing: choosing a
 /// fixed wallpaper writes its name here, and nothing advances it.
-pub const SLEEP_IMAGE_CURSOR_PATH: &str = "/sdcard/WallpapersIDX.TXT";
+pub const SLEEP_IMAGE_CURSOR_PATH: &str = "/sdcard/System/SLEEPIDX.TXT";
 /// Bounded number of files examined on each entry to sleep mode.
 pub const MAX_SLEEP_IMAGE_CANDIDATES: usize = 32;
 const BMP_FILE_HEADER_BYTES: usize = 14;

@@ -55,6 +55,16 @@ const LEGACY_CACHES: [&str; 2] = ["READER/CACHE", "CACHE"];
 /// described `RUSTMIX`.
 const LEGACY_DROPPED_FILES: [&str; 3] = ["MENU.TXT", "LEGGIMI.TXT", "README.TXT"];
 
+/// Files that v1.5.0 wrote at the top of the card instead of in
+/// [`SYSTEM_FOLDER`], with their right names there: renaming `RUSTMIX/AUDIO`
+/// to `Audiobooks` also turned `RUSTMIX/AUDIOPOS.TXT` into
+/// `AudiobooksPOS.TXT`, and the same for the two `SLEEP` files.
+const MISPLACED_BY_V150: [(&str, &str); 3] = [
+    ("AudiobooksPOS.TXT", "AUDIOPOS.TXT"),
+    ("WallpapersAT.TXT", "SLEEPAT.TXT"),
+    ("WallpapersIDX.TXT", "SLEEPIDX.TXT"),
+];
+
 /// Files under [`SYSTEM_FOLDER`] that name books by their full path, each
 /// with the `.BAK` the Reader keeps of it.
 const PATH_FILES: [&str; 5] = [
@@ -245,6 +255,40 @@ fn same_contents(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Puts back in [`SYSTEM_FOLDER`] the files v1.5.0 kept at the top of the
+/// card ([`MISPLACED_BY_V150`]). They were written after the move, so they
+/// win over the copy in `System`; for the audiobook positions the two are
+/// merged, because the one in `System` still holds every title listened to
+/// before the update. Runs at every boot and costs three lookups once
+/// there is nothing left to repair. Returns how many files it put back.
+pub fn repair_misplaced_system_files(root: impl AsRef<Path>) -> usize {
+    let root = root.as_ref();
+    let system = root.join(SYSTEM_FOLDER);
+    let mut repaired = 0;
+    for (misplaced_name, name) in MISPLACED_BY_V150 {
+        let misplaced = root.join(misplaced_name);
+        // What the interrupted temporary-file saves may have left.
+        let _ = fs::remove_file(misplaced.with_extension("TMP"));
+        let Ok(newer) = fs::read_to_string(&misplaced) else {
+            continue;
+        };
+        if fs::create_dir_all(&system).is_err() {
+            continue;
+        }
+        let target = system.join(name);
+        let contents = if name == "AUDIOPOS.TXT" {
+            let older = fs::read_to_string(&target).unwrap_or_default();
+            crate::audiobook::AudiobookPositions::parse(&format!("{older}\n{newer}")).serialized()
+        } else {
+            newer
+        };
+        if fs::write(&target, contents).is_ok() && fs::remove_file(&misplaced).is_ok() {
+            repaired += 1;
+        }
+    }
+    repaired
+}
+
 /// `name (2).ext`, `name (3).ext`... beside `path`: the first one free.
 fn free_name(path: &Path) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_string_lossy().into_owned();
@@ -365,7 +409,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{migrate_legacy_layout, Migration};
+    use super::{migrate_legacy_layout, repair_misplaced_system_files, Migration};
     use crate::reading_stats::book_id_for;
 
     fn card(name: &str) -> PathBuf {
@@ -391,6 +435,50 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs()
+    }
+
+    #[test]
+    fn files_v150_left_at_the_top_go_back_into_system() {
+        let root = card("misplaced");
+        write(
+            &root.join("System/AUDIOPOS.TXT"),
+            "# positions\nOld book\t2\t100\t5000\nBoth\t0\t10\t100\n",
+        );
+        write(
+            &root.join("AudiobooksPOS.TXT"),
+            "# positions\nBoth\t3\t300\t9000\nNew book\t1\t50\t700\n",
+        );
+        write(&root.join("AudiobooksPOS.TMP"), "half");
+        write(&root.join("System/SLEEPIDX.TXT"), "1");
+        write(&root.join("WallpapersIDX.TXT"), "4");
+        write(&root.join("WallpapersAT.TXT"), "1765000000");
+
+        assert_eq!(repair_misplaced_system_files(&root), 3);
+
+        let positions =
+            crate::audiobook::AudiobookPositions::load(&root.join("System/AUDIOPOS.TXT"));
+        assert_eq!(positions.get("Old book").unwrap().track, 2);
+        assert_eq!(positions.get("Both").unwrap().position_ms, 9000);
+        assert_eq!(positions.get("New book").unwrap().byte_offset, 50);
+        assert_eq!(positions.most_recent(), Some("New book"));
+        assert_eq!(
+            fs::read_to_string(root.join("System/SLEEPIDX.TXT")).unwrap(),
+            "4"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("System/SLEEPAT.TXT")).unwrap(),
+            "1765000000"
+        );
+        for gone in [
+            "AudiobooksPOS.TXT",
+            "AudiobooksPOS.TMP",
+            "WallpapersIDX.TXT",
+            "WallpapersAT.TXT",
+        ] {
+            assert!(!root.join(gone).exists(), "{gone}");
+        }
+        assert_eq!(repair_misplaced_system_files(&root), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -134,7 +134,7 @@ mod firmware {
     /// UTC unix time of the last sleep entry, read back on wake to decide
     /// between the fast and the full waveform (see
     /// `panel_refresh::wake_uses_fast_waveform`). FAT 8.3 name.
-    const SLEEP_TIMESTAMP_PATH: &str = "/sdcard/WallpapersAT.TXT";
+    const SLEEP_TIMESTAMP_PATH: &str = "/sdcard/System/SLEEPAT.TXT";
 
     /// SD record of every reset that is not a plain power-on or deep-sleep
     /// wake, plus the error text of any fatal `firmware::run` exit (see
@@ -357,6 +357,10 @@ mod firmware {
                 } else {
                     warn!("{line}");
                 }
+            }
+            let repaired = sd_layout::repair_misplaced_system_files(SD_MOUNT_POINT);
+            if repaired > 0 {
+                info!("rustmix-wave=sd-layout-repair moved-into-system={repaired}");
             }
         }
         let reset_reason_span = boot_profile::span("reset-reason-record");

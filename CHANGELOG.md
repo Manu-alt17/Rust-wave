@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Fixes:
+
+- v1.5.0 kept three files at the top of the card instead of in `System`: the audiobook positions (`AudiobooksPOS.TXT` instead of `System/AUDIOPOS.TXT`), and the sleep-screen time and wallpaper index (`WallpapersAT.TXT`, `WallpapersIDX.TXT` instead of `System/SLEEPAT.TXT`, `SLEEPIDX.TXT`). Renaming `RUSTMIX/AUDIO` to `Audiobooks` in the source had also renamed `RUSTMIX/AUDIOPOS.TXT`, and the same for the two `SLEEP` files. Since the move had put the old positions in `System/AUDIOPOS.TXT`, an updated device no longer found where each audiobook had stopped. The paths are right again, and at boot the misplaced files go back into `System` (`sd_layout::repair_misplaced_system_files`): the positions are merged, so both the titles listened to before the update and those after keep their place.
+
 ## v1.5.0 — Stable: the card in four folders, big books, a USB disk that lets go
 
 The first stable release of the E-ink merge: everything in the v1.5.0 betas below, published as stable from `feature/ota-update`, which now holds the beta line. A card of an earlier firmware is moved to the new folders by itself on the first start. Since v1.5.0-beta.5:
