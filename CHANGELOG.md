@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.5.2 — Standby waits for Back
+
+- Power and Back pressed together put the device in standby and then left it stuck on the sleep screen. Back is GPIO0, a strapping pin of the ESP32-S3: held at the moment the board gets power, it starts the chip's ROM download mode instead of the firmware, and only holding Power for about 6 seconds got out of it. Standby now waits for Back to be released (at most 10 seconds) before cutting the power, and notes in `System/BOOTTIME.LOG` when it had to. Waking the device with Back held still starts download mode: that choice is made by the chip before any firmware runs, so wake it with Power alone.
+
 ## v1.5.1 — Audiobooks find their place again
 
 A fix to v1.5.0, for every device that has it:

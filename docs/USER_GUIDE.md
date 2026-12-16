@@ -1,6 +1,6 @@
 # Rustmix Wave user guide
 
-This guide describes version 1.5.1 (1.5.0 with a fix), published as stable from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
+This guide describes version 1.5.2 (1.5.0 with two fixes), published as stable from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
 
 Images named `rendered-*.png` are drawn by the firmware's own renderer and match the panel pixel for pixel; the `*.jpg` photographs predate the merge. See [`screenshots/README.md`](../screenshots/README.md).
 
@@ -206,6 +206,7 @@ When done, eject the disk on the computer, then press any key on the device, BOO
 - **Automatic standby**: see Settings → Schermo.
 - **Power, long press**: a menu to clear ghosting with a full refresh (the display also runs one by itself every 50 partial refreshes) and to restart the device (**Riavvia**), which saves the reading and listening positions first. There is no separate "power off": standby already cuts the power.
 - Holding Power for about 6 seconds cuts the power in hardware, like on any device with a PMIC.
+- Wake the device with **Power alone**. Back is also the chip's "programming" key: held while the power comes back, the chip waits for a firmware over the cable instead of starting, and the screen stays on the sleep image. If that happens, hold Power for about 6 seconds, then press it again. Standby itself waits for Back to be released before cutting the power, so pressing the two keys together to enter standby is safe.
 
 ## 11. Screenshot index
 
