@@ -3670,6 +3670,37 @@ mod firmware {
     /// an explicit power-key press and the idle-timeout auto-sleep check --
     /// so the two can never drift into two different sleep-entry sequences.
     #[allow(clippy::too_many_arguments)]
+    /// Wait, at most a few seconds, for the Back key (GPIO0, active low) to be
+    /// released before the power is cut. See the call in
+    /// [`enter_deep_sleep_mode`].
+    fn wait_for_back_release() {
+        const BACK_GPIO: i32 = 0;
+        const LIMIT: Duration = Duration::from_secs(10);
+        let started = Instant::now();
+        let mut held = false;
+        while unsafe { sys::gpio_get_level(BACK_GPIO) } == 0 {
+            held = true;
+            if started.elapsed() >= LIMIT {
+                warn!(
+                    "rustmix-wave=sleep-entry back-key=still-held waited-ms={}",
+                    LIMIT.as_millis()
+                );
+                append_boot_timing_log("rustmix-wave=sleep-entry back-key=still-held");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if held {
+            // Past the key's bounce, so a last contact cannot count.
+            std::thread::sleep(Duration::from_millis(100));
+            let waited = started.elapsed().as_millis();
+            info!("rustmix-wave=sleep-entry back-key=released waited-ms={waited}");
+            append_boot_timing_log(&format!(
+                "rustmix-wave=sleep-entry back-key=released waited-ms={waited}"
+            ));
+        }
+    }
+
     fn enter_deep_sleep_mode<SPI, DC, RST, CS, BUSY, DELAY, POWER, BoardI2c, PmicI2c>(
         panel: &mut Epaper397<SPI, DC, RST, CS, BUSY, DELAY, POWER>,
         frame: &mut FrameBuffer,
@@ -3897,6 +3928,13 @@ mod firmware {
             "rustmix-wave=sleep-entry uptime-ms={uptime_ms} restore-route={} method=pmic-power-off {battery}",
             restore_route.marker()
         ));
+        // Back is GPIO0, a boot strapping pin: held while the board gets
+        // power again, it starts the chip's ROM download mode instead of
+        // this firmware, and the device stays on the sleep screen until a
+        // long press of Power cuts it. Power-key and Back pressed together
+        // to enter standby is exactly that hand position, so power is cut
+        // only once Back is up.
+        wait_for_back_release();
         let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::SleepMarkerPending);
         let pmic_shutdown_attempted = match misc_power.write_shutdown_marker() {
             Ok(()) => {
