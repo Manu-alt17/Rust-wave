@@ -427,6 +427,19 @@ where
         self.update_bits(CHARGE_GAUGE_WDT_CTRL, WDT_ENABLE_BIT, true)
     }
 
+    /// Raw `(CHARGE_GAUGE_WDT_CTRL, WDT_CTRL)` bytes, for boot logging only:
+    /// read before [`disarm_wake_watchdog`](Self::disarm_wake_watchdog),
+    /// they say whether the watchdog armed before the last power-off is
+    /// still enabled (bit 0 of the first) and configured (16 s, all off:
+    /// `0x34` in the low six bits of the second) after the PMIC powered the
+    /// board on again. The guard only helps if it survives.
+    pub fn read_watchdog_registers(&mut self) -> Result<(u8, u8)> {
+        Ok((
+            self.read_register(CHARGE_GAUGE_WDT_CTRL)?,
+            self.read_register(WDT_CTRL)?,
+        ))
+    }
+
     /// Disarm the PMIC watchdog. Called on every boot as early as possible
     /// and whenever the firmware stays running after arming it.
     pub fn disarm_wake_watchdog(&mut self) -> Result<()> {

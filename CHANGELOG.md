@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.0-beta.3 — Standby waits for Back
+
+- From v1.5.2: Power and Back pressed together put the device in standby and then left it stuck on the sleep screen. Back is GPIO0, a strapping pin of the ESP32-S3: held at the moment the board gets power, it starts the chip's ROM download mode instead of the firmware, and only holding Power for about 6 seconds got out of it. Standby now waits for Back to be released (at most 10 seconds) before cutting the power, and notes in `System/BOOTTIME.LOG` when it had to. Waking the device with Back held still starts download mode: that choice is made by the chip before any firmware runs, so wake it with Power alone.
+- Diagnostic: the sleep path arms the PMIC watchdog before powering off, so that a wake ending in download mode switches itself off after 16 seconds; on the device it never does. Every boot now records in `System/BOOTTIME.LOG`, before disarming it, whether that watchdog is still enabled and configured (`wdt-enable=`, `wdt-ctrl=`, `armed=` on the `pmic-power-source` line), to tell whether the PMIC clears it while the board is off.
+
 ## v1.6.0-beta.2 — Download from the Wi-Fi page, covers, much faster
 
 - **Faster downloads.** 1.6.0-beta.1 downloaded at about 50 KB/s (32 MB in ten minutes): Wi-Fi stayed in modem sleep, which answers the server only when the radio wakes, and every redraw of the progress stopped the network. Now, while a server is in use, Wi-Fi is fully awake and the CPU at its top clock; the download runs on its own worker while the screen redraws, writes the card in 32 KB blocks, and the TCP receive window is twice as wide. The speed shows on the device, on the page and in the log (`remote-download bytes= ms= kbps=`).

@@ -434,6 +434,23 @@ mod firmware {
                 false
             }
         };
+        // Diagnostic: whether the watchdog armed before the last power-off
+        // is still enabled now. If the PMIC clears it while off, the guard
+        // below can never fire in download mode.
+        let watchdog_at_boot = match panel_power.read_watchdog_registers() {
+            Ok((enable, control)) => {
+                let line = format!(
+                    "wdt-enable=0x{enable:02X} wdt-ctrl=0x{control:02X} armed={}",
+                    enable & 1 == 1
+                );
+                info!("rustmix-wave=pmic-wake-watchdog status=read {line}");
+                line
+            }
+            Err(error) => {
+                warn!("rustmix-wave=pmic-wake-watchdog status=read-failed error={error:#}");
+                "wdt=read-failed".to_string()
+            }
+        };
         // The sleep path arms the PMIC watchdog before powering off, so a
         // wake that ends up in ROM download mode (Back/GPIO0 held) powers
         // itself off instead of hanging. Firmware is running, so disarm it.
@@ -463,7 +480,7 @@ mod firmware {
                 boot_profile::mark_with(
                     "pmic-power-source",
                     Some(format!(
-                        "pwron=0x{pwron:02X} pwroff=0x{pwroff:02X} shutdown-marker={pmic_shutdown_marker} previous-stage={previous_stage}"
+                        "pwron=0x{pwron:02X} pwroff=0x{pwroff:02X} shutdown-marker={pmic_shutdown_marker} previous-stage={previous_stage} {watchdog_at_boot}"
                     )),
                 );
                 Some(pwron)
