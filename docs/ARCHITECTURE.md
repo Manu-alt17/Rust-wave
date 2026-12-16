@@ -126,6 +126,18 @@ Library and Home covers are stretched to the cell's shape, so the whole cover sh
 
 Without a saved network the same screen opens a hotspot (`Configuration::Mixed`, AP + STA) with a QR code to join it; `src/dns_captive_portal.rs` answers every DNS query with the device's address so the phone opens the setup page by itself. Up to 8 networks are saved. With several saved networks the boot scans first and tries the ones in range; with one it connects straight away.
 
+## Library from a server
+
+`src/remote_library/` is Upload → Server. Everything but the transport is host-tested:
+
+- `config.rs`: `System/SERVERS.TXT` (`ServersConfig`, `ServerConfig`, whose `Debug` hides secrets) and `url.rs`, the address rules (`http://` only on the home network);
+- `jellyfin.rs`: the Jellyfin/Emby API behind a `Transport` trait (login, libraries, folders, tracks, download requests), with one retry after a 401 on an expired session;
+- `mod.rs`: `download_files`, which writes every file to `<name>.part` first, checks the free space, and on any failure or cancel removes what it wrote; `destination.rs`, the names on the card (`name (2).ext`, never overwriting);
+- `runner.rs`: what the screen's requests do; `portal.rs`, the Wi-Fi page's Servers tab (form, list without secrets, Test, Trust);
+- `espidf.rs`: `EspTransport` over `EspHttpConnection`. Public certificates go through the CA bundle; a trusted one is pinned by our own `crt_bundle_attach` callback, which accepts only the certificate whose SHA-256 is saved. A failed handshake is probed once more to read the fingerprint the page offers to trust.
+
+The screen state is `app::remote::RemoteUiState`. Its requests are carried out synchronously on the main task, like the OTA install, which has the stack TLS needs; the download redraws the progress every few seconds and reads BOOT from the input queue to cancel. The page's Test runs there too, through `WifiTransferServer::take_pending_server_test`.
+
 ## Main task and workers
 
 The main task has a 96 KiB stack (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`), including room for an OTA install. `AppState` is heap-boxed. Heavy work runs on short-lived workers with PSRAM stacks (`src/runtime_worker.rs`), which log memory before and after and return compact results:

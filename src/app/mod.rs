@@ -15,6 +15,7 @@ pub mod menu;
 pub mod reader_atkinson_next_assets;
 pub mod reader_literata_assets;
 pub mod reader_typography;
+pub mod remote;
 pub mod router;
 pub mod screens;
 pub mod setup;

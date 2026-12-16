@@ -270,10 +270,16 @@ pub fn is_protected_portal_path(relative: &str) -> bool {
         .map(str::to_ascii_uppercase)
         .collect::<Vec<_>>()
         .join("/");
-    matches!(
-        canonical.as_str(),
-        "SYSTEM/WIFI.TXT" | "SYSTEM/CLOCK.TXT" | "SYSTEM/DISPLAY.TXT"
-    )
+    // The temporary and backup copies a save leaves for a moment hold the
+    // same secrets as the file itself.
+    let Some(name) = canonical.strip_prefix("SYSTEM/") else {
+        return false;
+    };
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(stem, "WIFI" | "CLOCK" | "DISPLAY" | "SERVERS")
+        && matches!(extension, "TXT" | "TMP" | "BAK")
 }
 
 /// One file or folder name the SD card's FAT filesystem (long names on)
@@ -496,6 +502,10 @@ pub mod espidf {
     use crate::reader::{
         book_format_from_path, scan_txt_library, ReaderBook, READER_BOOKS_DIRECTORY,
     };
+    use crate::remote_library::{
+        config::{ServersConfig, SERVERS_CONFIG_PATH},
+        portal::{servers_json, trust_certificate, ServerForm, ServerTestState, MAX_FORM_BYTES},
+    };
     use crate::storage::SD_MOUNT_POINT;
 
     use super::{
@@ -702,6 +712,7 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 <button class="tab" data-tab="wallpaper" onclick="showTab('wallpaper')" data-en="Wallpapers">Sfondi</button>
 <button class="tab" data-tab="files" onclick="showTab('files')" data-en="Files">File</button>
 <button class="tab" data-tab="wifi" onclick="showTab('wifi')">Wi-Fi</button>
+<button class="tab" data-tab="servers" onclick="showTab('servers')">Server</button>
 </nav>
 <div class="wrap" id="app">
 
@@ -807,6 +818,14 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 </div>
 </section>
 </div>
+<section id="tab-servers" class="tabpanel" hidden>
+<div class="card">
+<h2 data-en="Home servers">Server di casa</h2>
+<p class="hint" data-en="The device downloads books and audiobooks from these servers: on the device, Upload, then Server. Jellyfin and Emby are supported for now.">Il dispositivo scarica libri e audiolibri da questi server: sul dispositivo, Carica, poi Server. Per ora funzionano Jellyfin ed Emby.</p>
+<div id="srvList"></div>
+<button class="btn" style="margin-top:.6rem" onclick="srvOpenForm(null)" data-en="Add a server">Aggiungi un server</button>
+</div>
+</section>
 <div id="toast" hidden role="status"></div>
 <script>
 // --- base ---
@@ -2167,6 +2186,117 @@ async function wifiForget(ssid){
   try{await api('/api/networks/delete?ssid='+enc(ssid),{method:'POST'});setTimeout(wifiLoadSaved,400)}catch(e){fail(e)}
 }
 
+// --- server: Jellyfin ed Emby, da cui il dispositivo scarica ---
+// The device never sends back a password, key or session: a field left
+// empty while editing keeps the saved one.
+let srvSaved=[];
+async function srvLoad(){
+  try{
+    srvSaved=JSON.parse(await api('/api/servers'));
+    let html='';
+    srvSaved.forEach((srv,i)=>{
+      let who=srv.has_api_key?L('chiave API','API key'):(srv.user?L('utente ','user ')+escapeHtml(srv.user):'');
+      let cert=srv.certificate?' · '+L('certificato fidato','trusted certificate'):'';
+      html+='<div class="net"><div class="name" style="flex-direction:column;align-items:flex-start;gap:.1rem"><span>'+escapeHtml(srv.name)+'</span><span class="hint" style="margin:0;font-weight:400">'+escapeHtml(srv.label)+' · '+escapeHtml(srv.url)+(who?' · '+who:'')+cert+'</span><span class="hint" id="srvTest'+i+'" role="status" style="margin:0;font-weight:400"></span></div>'
+        +'<button class="btn small primary" onclick="srvTest('+i+')">'+L('Prova','Test')+'</button>'
+        +'<button class="btn small" onclick="srvOpenForm('+i+')">'+L('Modifica','Edit')+'</button>'
+        +'<button class="btn small danger" onclick="srvDelete('+i+')">'+L('Elimina','Delete')+'</button></div>';
+    });
+    $('srvList').innerHTML=html||'<p class="hint">'+L('Nessun server salvato.','No servers saved.')+'</p>';
+  }catch(e){$('srvList').innerHTML='<p class="hint">'+escapeHtml(explainError(e))+'</p>'}
+}
+function srvOpenForm(index){
+  let srv=index===null?null:srvSaved[index];
+  let login=srv?!srv.has_api_key:false;
+  let keep=L('lascia vuoto per non cambiarla','leave empty to keep it');
+  let sheet=openSheet('<h2>'+(srv?L('Modifica server','Edit server'):L('Aggiungi un server','Add a server'))+'</h2>'
+    +'<p class="hint">'+L('Tipo: Jellyfin o Emby','Kind: Jellyfin or Emby')+'</p>'
+    +'<input type="text" id="srvName" autocomplete="off" maxlength="32" placeholder="'+L('Nome (es. Casa)','Name (e.g. Home)')+'">'
+    +'<input type="text" id="srvUrl" autocomplete="off" autocapitalize="none" inputmode="url" placeholder="'+L('Indirizzo (es. 192.168.1.10:8096)','Address (e.g. 192.168.1.10:8096)')+'">'
+    +'<label class="choice"><input type="radio" name="srvAuth" value="apikey"'+(login?'':' checked')+'><span>'+L('Chiave API','API key')+'</span></label>'
+    +'<label class="choice"><input type="radio" name="srvAuth" value="login"'+(login?' checked':'')+'><span>'+L('Utente e password','User and password')+'</span></label>'
+    +'<div id="srvKeyBox"><input type="password" id="srvKey" autocomplete="off" autocapitalize="none" placeholder="'+(srv&&srv.has_api_key?keep:L('Chiave API','API key'))+'"></div>'
+    +'<div id="srvLoginBox"><input type="text" id="srvUser" autocomplete="off" autocapitalize="none" placeholder="'+L('Utente','User')+'"><input type="password" id="srvPw" autocomplete="off" autocapitalize="none" placeholder="'+(srv&&srv.has_password?keep:L('Password','Password'))+'"></div>'
+    +'<p class="hint">'+L('In Jellyfin la chiave si crea da Dashboard, Chiavi API. Con utente e password, l\'utente deve avere attivo «Consenti il download dei contenuti multimediali». Un indirizzo senza https:// vale solo per la rete di casa.','In Jellyfin a key is made from Dashboard, API Keys. With a user and password, the user needs "Allow media downloading" turned on. An address without https:// works only on the home network.')+'</p>'
+    +'<p class="hint" id="srvFormStatus" role="status"></p>'
+    +'<div class="actions"><button class="btn" id="srvNo">'+L('Annulla','Cancel')+'</button><button class="btn primary" id="srvOk">'+L('Salva','Save')+'</button></div>');
+  let q=id=>sheet.querySelector(id);
+  q('#srvName').value=srv?srv.name:'';
+  q('#srvUrl').value=srv?srv.url:'';
+  q('#srvUser').value=srv?srv.user:'';
+  let sync=()=>{let isLogin=sheet.querySelector('input[name=srvAuth]:checked').value==='login';q('#srvKeyBox').hidden=isLogin;q('#srvLoginBox').hidden=!isLogin};
+  sheet.querySelectorAll('input[name=srvAuth]').forEach(el=>el.onchange=sync);
+  sync();
+  q('#srvNo').onclick=closeSheet;
+  q('#srvOk').onclick=async()=>{
+    let auth=sheet.querySelector('input[name=srvAuth]:checked').value;
+    let fields={previous:srv?srv.name:'',kind:srv?srv.kind:'jellyfin',name:q('#srvName').value.trim(),url:q('#srvUrl').value.trim(),auth:auth,apikey:auth==='apikey'?q('#srvKey').value.trim():'',user:auth==='login'?q('#srvUser').value.trim():'',password:auth==='login'?q('#srvPw').value:''};
+    if(!fields.name||!fields.url){q('#srvFormStatus').textContent=L('Scrivi nome e indirizzo.','Type a name and an address.');return}
+    let body=Object.keys(fields).map(k=>k+'='+enc(fields[k])).join('&');
+    try{
+      await api('/api/servers',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body});
+      closeSheet();srvLoad();toast(L('Server salvato. Usa Prova per controllarlo.','Server saved. Use Test to check it.'));
+    }catch(e){q('#srvFormStatus').textContent=srvExplain(String(e.message||e))}
+  };
+  q('#srvName').focus();
+}
+function srvExplain(raw){
+  const known=[
+    [/only works on the home network/i,L('Senza https:// si può usare solo un indirizzo della rete di casa (192.168..., 10..., nome.local).','Without https:// only a home network address can be used (192.168..., 10..., name.local).')],
+    [/API key missing/i,L('Scrivi la chiave API.','Type the API key.')],
+    [/password missing/i,L('Scrivi la password.','Type the password.')],
+    [/user missing/i,L('Scrivi il nome utente.','Type the user name.')],
+    [/at most \d+ servers/i,L('Si possono salvare al massimo 6 server.','At most 6 servers can be saved.')],
+    [/two servers are called/i,L('Esiste già un server con questo nome.','A server with this name already exists.')],
+    [/invalid host|invalid port|must start with|empty address|address too long/i,L('Indirizzo non valido: scrivilo come 192.168.1.10:8096 oppure https://nome.dominio.','Invalid address: write it as 192.168.1.10:8096 or https://name.domain.')],
+    [/server name must be/i,L('Il nome deve avere da 1 a 32 caratteri.','The name must be 1 to 32 characters.')]
+  ];
+  for(const [pattern,text] of known){if(pattern.test(raw))return text}
+  return explainError(raw);
+}
+async function srvDelete(i){
+  let srv=srvSaved[i];
+  if(!await askConfirm(L('Eliminare il server?','Delete this server?'),L('«'+srv.name+'» e le sue credenziali verranno tolti dal dispositivo. I libri già scaricati restano.','"'+srv.name+'" and its credentials will be removed from the device. Books already downloaded stay.'),L('Elimina','Delete')))return;
+  try{await api('/api/servers/delete?name='+enc(srv.name),{method:'POST'});srvLoad()}catch(e){fail(e)}
+}
+function srvNote(i,html){let el=$('srvTest'+i);if(el)el.innerHTML=html}
+async function srvTest(i){
+  let srv=srvSaved[i];
+  srvNote(i,escapeHtml(L('Provo a collegarmi...','Trying to connect...')));
+  try{await api('/api/servers/test?name='+enc(srv.name),{method:'POST'})}catch(e){srvNote(i,escapeHtml(explainError(e)));return}
+  srvPollTest(i,0);
+}
+const SRV_FAIL={
+  offline:['Il dispositivo non è collegato a una rete Wi-Fi di casa.','The device is not on a home Wi-Fi network.'],
+  credentials:['Mancano chiave API o utente e password.','The API key or user and password are missing.'],
+  unauthorized:['Il server ha rifiutato utente, password o chiave.','The server refused the user, password or key.'],
+  forbidden:['Il server non consente il download a questo utente: in Jellyfin attiva «Consenti il download dei contenuti multimediali».','The server does not let this user download: in Jellyfin turn on "Allow media downloading".'],
+  'not-found':['Indirizzo raggiunto, ma non risponde come Jellyfin o Emby.','The address answers, but not as Jellyfin or Emby.'],
+  network:['Il server non risponde: controlla indirizzo e porta, e che sia acceso.','The server does not answer: check address and port, and that it is on.'],
+  status:['Il server ha risposto con un errore.','The server answered with an error.'],
+  parse:['La risposta non è quella di Jellyfin o Emby: controlla l\'indirizzo.','The answer is not Jellyfin\'s or Emby\'s: check the address.']
+};
+async function srvPollTest(i,round){
+  let srv=srvSaved[i];
+  if(!srv||activeTab!=='servers')return;
+  let t;
+  try{t=(await readStatus(true)).server_test||{state:'idle'}}catch(e){setTimeout(()=>srvPollTest(i,round+1),1500);return}
+  if(t.state==='testing'){if(round>90){srvNote(i,escapeHtml(L('Nessuna risposta dal dispositivo.','No answer from the device.')));return}setTimeout(()=>srvPollTest(i,round+1),1000);return}
+  if(t.state==='passed'){srvNote(i,escapeHtml(L('Collegato: ','Connected: ')+t.libraries+L(' librerie di libri.',' book libraries.')));return}
+  if(t.state==='certificate'){
+    let fp=(t.fingerprint||'').match(/.{1,4}/g).join(' ');
+    let head=t.changed?L('Attenzione: il certificato è cambiato rispetto a quello fidato. Se l\'hai rinnovato tu, fidati del nuovo; altrimenti qualcuno potrebbe fingersi il server.','Warning: the certificate changed from the trusted one. If you renewed it yourself, trust the new one; otherwise someone may be pretending to be the server.'):L('Il certificato di questo server non è verificabile (normale per un server di casa). Controlla che l\'impronta sia quella del tuo server, poi fidati:','This server\'s certificate cannot be checked (normal for a home server). Check that the fingerprint is your server\'s, then trust it:');
+    srvNote(i,escapeHtml(head)+'<br><code style="overflow-wrap:anywhere">'+escapeHtml(fp)+'</code><br><button class="btn small primary" style="margin-top:.4rem" onclick="srvTrust('+i+')">'+L('Fidati di questo certificato','Trust this certificate')+'</button>');
+    return;
+  }
+  if(t.state==='failed'){let m=SRV_FAIL[t.code];srvNote(i,escapeHtml(m?L(m[0],m[1]):L('Non riuscito: ','Failed: ')+(t.detail||'')));return}
+  srvNote(i,'');
+}
+async function srvTrust(i){
+  let srv=srvSaved[i];
+  try{await api('/api/servers/trust?name='+enc(srv.name),{method:'POST'});await srvLoad();srvTest(i)}catch(e){fail(e)}
+}
+
 // --- schede e avvio ---
 function applyLang(){
   document.documentElement.lang=LANG;
@@ -2187,6 +2317,7 @@ function showTab(name){
   else if(name==='wallpaper'){showWallpaperSources();refreshSleepGallery()}
   else if(name==='files')fxOpen(fx.path,true);
   else if(name==='wifi')wifiShow();
+  else if(name==='servers')srvLoad();
 }
 function refreshActiveTab(){fxCounts.clear();showTab(activeTab);fetchSpace()}
 async function initApp(){
@@ -2234,6 +2365,10 @@ initApp();
         sleep_mode: SleepScreenMode,
         sleep_fixed: Option<String>,
         pending_sleep_screen: Option<SleepScreenRequest>,
+        /// "Test connection" on the Servers tab: where it stands, and the
+        /// server the runtime owner is to test next.
+        server_test: ServerTestState,
+        pending_server_test: Option<String>,
     }
 
     impl SharedStatus {
@@ -2259,6 +2394,8 @@ initApp();
                 sleep_mode: SleepScreenMode::default(),
                 sleep_fixed: None,
                 pending_sleep_screen: None,
+                server_test: ServerTestState::Idle,
+                pending_server_test: None,
             }
         }
 
@@ -2362,7 +2499,7 @@ initApp();
                 task_caps: esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
                 max_open_sockets: 4,
                 max_sessions: 4,
-                max_uri_handlers: 20,
+                max_uri_handlers: 26,
                 // esp-idf-svc's default, spelled out because the hotspot
                 // depends on it: when all sockets are taken, the least
                 // recently used one makes room for a new connection.
@@ -2534,7 +2671,7 @@ initApp();
                 // else for minutes. A plain status read does not, so a page
                 // left open and forgotten still lets the portal close.
                 let alive = query_value(request.uri(), "alive").is_some();
-                let (snapshot, sleep) = {
+                let (snapshot, sleep, server_test) = {
                     let mut guard = lock(&status_shared);
                     if alive {
                         guard.touch_activity();
@@ -2545,11 +2682,12 @@ initApp();
                             guard.sleep_mode.marker(),
                             guard.sleep_fixed.as_deref(),
                         ),
+                        guard.server_test.to_json(),
                     )
                 };
                 let (total_bytes, free_bytes) = sd_space_bytes().unwrap_or((0, 0));
                 let body = format!(
-                    "{{\"state\":\"{}\",\"last_action\":\"{}\",\"last_bytes\":{},\"total_bytes\":{total_bytes},\"free_bytes\":{free_bytes},\"hotspot\":{},\"lang\":\"{}\",\"wifi_join\":{},\"sleep\":{sleep}}}",
+                    "{{\"state\":\"{}\",\"last_action\":\"{}\",\"last_bytes\":{},\"total_bytes\":{total_bytes},\"free_bytes\":{free_bytes},\"hotspot\":{},\"lang\":\"{}\",\"wifi_join\":{},\"sleep\":{sleep},\"server_test\":{server_test}}}",
                     snapshot.state.label(),
                     json_escape(&snapshot.last_action),
                     snapshot.last_bytes,
@@ -2627,6 +2765,105 @@ initApp();
                     guard.pending_delete = Some(ssid);
                 }
                 request.into_ok_response()?.write_all(b"deleted")?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
+            // Servers tab: the servers "From a server" can download from.
+            // Saved here, on the card; the list never carries a password,
+            // key or session back to the page.
+            let servers_shared = Arc::clone(&shared);
+            server.fn_handler("/api/servers", Method::Get, move |request| {
+                lock(&servers_shared).touch_activity();
+                let config = ServersConfig::load_from_path(SERVERS_CONFIG_PATH)?;
+                request
+                    .into_response(200, Some("OK"), &[("Cache-Control", "no-store")])?
+                    .write_all(servers_json(&config).as_bytes())?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
+            let save_server_shared = Arc::clone(&shared);
+            server.fn_handler("/api/servers", Method::Post, move |mut request| {
+                ensure_same_origin(request.header("Origin"), request.header("Host"))?;
+                let mut body = Vec::new();
+                let mut chunk = [0_u8; 512];
+                loop {
+                    let read = request.read(&mut chunk)?;
+                    if read == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..read]);
+                    if body.len() > MAX_FORM_BYTES {
+                        bail!("form too large");
+                    }
+                }
+                let form = ServerForm::parse(std::str::from_utf8(&body)?)?;
+                let mut config = ServersConfig::load_from_path(SERVERS_CONFIG_PATH)?;
+                form.apply(&mut config)?;
+                config.save_to_path(SERVERS_CONFIG_PATH)?;
+                {
+                    let mut guard = lock(&save_server_shared);
+                    guard.touch_activity();
+                    guard.server_test = ServerTestState::Idle;
+                }
+                info!("rustmix-wave=wifi-transfer-server action=server-saved");
+                request.into_ok_response()?.write_all(b"saved")?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
+            let delete_server_shared = Arc::clone(&shared);
+            server.fn_handler("/api/servers/delete", Method::Post, move |request| {
+                ensure_same_origin(request.header("Origin"), request.header("Host"))?;
+                let name = required_query(request.uri(), "name")?;
+                let mut config = ServersConfig::load_from_path(SERVERS_CONFIG_PATH)?;
+                if !config.remove(&name) {
+                    bail!("server not found");
+                }
+                config.save_to_path(SERVERS_CONFIG_PATH)?;
+                {
+                    let mut guard = lock(&delete_server_shared);
+                    guard.touch_activity();
+                    guard.server_test = ServerTestState::Idle;
+                }
+                request.into_ok_response()?.write_all(b"deleted")?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
+            // The test itself runs on the device's main loop, which has the
+            // stack TLS needs; the page follows it through `/api/status`.
+            let test_server_shared = Arc::clone(&shared);
+            server.fn_handler("/api/servers/test", Method::Post, move |request| {
+                ensure_same_origin(request.header("Origin"), request.header("Host"))?;
+                let name = required_query(request.uri(), "name")?;
+                {
+                    let mut guard = lock(&test_server_shared);
+                    guard.touch_activity();
+                    guard.server_test = ServerTestState::Testing { name: name.clone() };
+                    guard.pending_server_test = Some(name);
+                }
+                request.into_ok_response()?.write_all(b"testing")?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
+            // Only the certificate the last test met can be trusted: the
+            // page names the server, never the fingerprint.
+            let trust_shared = Arc::clone(&shared);
+            server.fn_handler("/api/servers/trust", Method::Post, move |request| {
+                ensure_same_origin(request.header("Origin"), request.header("Host"))?;
+                let name = required_query(request.uri(), "name")?;
+                let fingerprint = lock(&trust_shared)
+                    .server_test
+                    .certificate_to_trust(&name)
+                    .context("test the server first")?;
+                let mut config = ServersConfig::load_from_path(SERVERS_CONFIG_PATH)?;
+                trust_certificate(&mut config, &name, &fingerprint)?;
+                config.save_to_path(SERVERS_CONFIG_PATH)?;
+                {
+                    let mut guard = lock(&trust_shared);
+                    guard.touch_activity();
+                    guard.server_test = ServerTestState::Idle;
+                }
+                info!("rustmix-wave=wifi-transfer-server action=server-certificate-trusted");
+                request.into_ok_response()?.write_all(b"trusted")?;
                 Ok::<(), anyhow::Error>(())
             })?;
 
@@ -2801,6 +3038,16 @@ initApp();
 
         pub fn take_pending_delete(&self) -> Option<String> {
             lock(&self.shared).pending_delete.take()
+        }
+
+        /// The server the page asked to test, once.
+        pub fn take_pending_server_test(&self) -> Option<String> {
+            lock(&self.shared).pending_server_test.take()
+        }
+
+        /// How the test the page asked for went.
+        pub fn set_server_test(&self, state: ServerTestState) {
+            lock(&self.shared).server_test = state;
         }
 
         /// The sleep screen the page asked for, once.
@@ -3129,6 +3376,11 @@ mod tests {
     fn configuration_files_are_protected() {
         assert!(is_protected_portal_path("/System/WIFI.TXT"));
         assert!(is_protected_portal_path("system/CLOCK.TXT"));
+        assert!(is_protected_portal_path("/System/SERVERS.TXT"));
+        assert!(is_protected_portal_path("System/servers.bak"));
+        assert!(is_protected_portal_path("System/WIFI.TMP"));
+        assert!(!is_protected_portal_path("System/AUDIOPOS.TXT"));
+        assert!(!is_protected_portal_path("System/CERTS/WIFI.TXT"));
         assert!(!is_protected_portal_path("/Books/NOTES001.TXT"));
         assert!(!is_protected_portal_path("/WIFI.TXT"));
     }

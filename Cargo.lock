@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "waveshare-epd397-rust-app"
-version = "1.5.1"
+version = "1.6.0-beta.1"
 dependencies = [
  "anyhow",
  "embedded-graphics",
@@ -1763,6 +1763,7 @@ dependencies = [
  "miniz_oxide",
  "png",
  "qrcode",
+ "serde_json",
 ]
 
 [[package]]

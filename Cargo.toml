@@ -1,6 +1,6 @@
 [package]
 name = "waveshare-epd397-rust-app"
-version = "1.5.1"
+version = "1.6.0-beta.1"
 authors = ["Piyush Daiya"]
 edition = "2021"
 resolver = "2"
@@ -66,6 +66,10 @@ png = "0.17"
 # the e-paper screen. `default-features = false` drops the optional `image`
 # rendering backend; only the raw module grid (`QrCode::to_colors`) is used.
 qrcode = { version = "0.14", default-features = false }
+# Upload > From a server: the JSON answers of Jellyfin, Emby (and later
+# Plex and Audiobookshelf). Already in the build through esp-idf-svc's
+# dependencies, so it adds no new crate.
+serde_json = "1"
 
 [target.'cfg(target_os = "espidf")'.dependencies]
 embedded-svc = "0.29"

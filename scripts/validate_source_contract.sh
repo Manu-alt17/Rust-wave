@@ -276,9 +276,12 @@ for fragment in (
 ):
     assert fragment in dictionary, f'dictionary contract missing: {fragment}'
 
-# Wi-Fi portal protects the configuration files by their resolved path.
-for protected in ('SYSTEM/WIFI.TXT', 'SYSTEM/CLOCK.TXT', 'SYSTEM/DISPLAY.TXT'):
-    assert f'"{protected}"' in wifi, f'protected portal path missing: {protected}'
+# Wi-Fi portal protects the configuration files by their resolved path,
+# with the temporary and backup copies a save leaves for a moment.
+assert 'matches!(stem, "WIFI" | "CLOCK" | "DISPLAY" | "SERVERS")' in wifi, 'protected portal files missing'
+assert 'matches!(extension, "TXT" | "TMP" | "BAK")' in wifi, 'protected portal extensions missing'
+for protected in ('/System/WIFI.TXT', '/System/SERVERS.TXT'):
+    assert f'is_protected_portal_path("{protected}")' in wifi, f'protected portal test missing: {protected}'
 assert 'fn resolve_portal_path' in wifi
 # ... and the folder they are in, which the page never deletes or moves.
 assert 'is_portal_system_folder(&path)' in wifi

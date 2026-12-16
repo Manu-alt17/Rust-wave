@@ -1,8 +1,8 @@
 //! Upload: choose how to copy files onto the card, over Wi-Fi from a
-//! browser or with the USB cable from a computer.
+//! browser, with the USB cable from a computer, or from a home server.
 //!
-//! Two tiles side by side, as on Home, and under them what the selected
-//! one does, so the choice can be made without opening either.
+//! Three tiles side by side, as on Home, and under them what the selected
+//! one does, so the choice can be made without opening any.
 
 use core::convert::Infallible;
 
@@ -11,7 +11,7 @@ use embedded_graphics::prelude::{Point, Size};
 use crate::{
     app::{
         i18n::t,
-        state::AppState,
+        state::{AppState, UPLOAD_SERVER_ACTION},
         widgets::{
             footer::{draw_footer, select_and_back},
             header::draw_header,
@@ -26,8 +26,8 @@ use crate::{
     orientation::OrientedFrameBuffer,
 };
 
-/// The two tiles fill the content width.
-const TILE_SIZE: Size = Size::new(((CONTENT_WIDTH - TILE_GAP_X) / 2) as u32, 150);
+/// The three tiles fill the content width.
+const TILE_SIZE: Size = Size::new(((CONTENT_WIDTH - 2 * TILE_GAP_X) / 3) as u32, 150);
 
 pub fn render_upload(
     display: &mut OrientedFrameBuffer<'_>,
@@ -37,6 +37,7 @@ pub fn render_upload(
     let preferences = state.display;
     let body = preferences.body_style();
     let wifi_selected = state.upload_selected == 0;
+    let server_selected = state.upload_selected == UPLOAD_SERVER_ACTION;
     // The same test the portal makes when it starts: an address on a Wi-Fi
     // network serves the page there, otherwise the device opens its hotspot.
     let connected = state.network.wifi_state == WifiConnectionState::Connected
@@ -62,11 +63,32 @@ pub fn render_upload(
         TILE_SIZE,
         t(locale, "USB cable", "Cavo USB"),
         TileIcon::Laptop,
-        !wifi_selected,
+        !wifi_selected && !server_selected,
+        preferences,
+    )?;
+    draw_icon_tile(
+        display,
+        Point::new(
+            CONTENT_LEFT + 2 * (TILE_SIZE.width as i32 + TILE_GAP_X),
+            FIRST_ROW_TOP,
+        ),
+        TILE_SIZE,
+        "Server",
+        TileIcon::Import,
+        server_selected,
         preferences,
     )?;
 
-    let (title, text) = if !wifi_selected {
+    let (title, text) = if server_selected {
+        (
+            t(locale, "From a home server", "Da un server di casa"),
+            t(
+                locale,
+                "Choose a book or an audiobook on Jellyfin or Emby and the reader downloads it onto the card, over Wi-Fi. Servers are added from the Wi-Fi page, Servers tab.",
+                "Scegli un libro o un audiolibro su Jellyfin o Emby e il lettore lo scarica sulla scheda, via Wi-Fi. I server si aggiungono dalla pagina Wi-Fi, scheda Server.",
+            ),
+        )
+    } else if !wifi_selected {
         (
             t(locale, "The card as a USB disk", "La scheda come disco USB"),
             t(
@@ -118,7 +140,7 @@ pub fn render_upload(
         9,
         6,
     )?;
-    if wifi_selected {
+    if wifi_selected || server_selected {
         let network = if connected {
             state.network.ssid_label()
         } else {
@@ -154,6 +176,7 @@ mod tests {
             (0, WifiConnectionState::Connected),
             (0, WifiConnectionState::ConfigurationMissing),
             (1, WifiConnectionState::Connected),
+            (2, WifiConnectionState::Connected),
         ] {
             let mut frame = FrameBuffer::new_white();
             let mut display = OrientedFrameBuffer::new(&mut frame, Default::default());

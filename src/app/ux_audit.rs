@@ -1390,6 +1390,7 @@ fn scenarios() -> Vec<(String, Arrange)> {
         ("wifi-connected", 0_usize, true),
         ("wifi-hotspot", 0, false),
         ("usb", 1, true),
+        ("server", 2, true),
     ] {
         add(
             &format!("upload-{name}"),
@@ -1524,7 +1525,244 @@ fn scenarios() -> Vec<(String, Arrange)> {
             state.card_warning_selected = 1;
         }),
     );
+    remote_scenarios(&mut add);
     list
+}
+
+/// Upload > From a server, in every state it can show.
+fn remote_scenarios(add: &mut dyn FnMut(&str, Arrange)) {
+    use crate::{
+        app::remote::{DownloadChoice, DownloadedInto, RemoteRow, RemoteServerRow, RemoteView},
+        remote_library::{
+            config::ServerKind,
+            model::{EntryKind, RemoteEntry, RemotePage},
+            DownloadProgress, RemoteError,
+        },
+    };
+
+    fn entry(id: &str, title: &str, author: &str, kind: EntryKind, format: &str) -> RemoteEntry {
+        RemoteEntry {
+            id: id.into(),
+            title: title.into(),
+            author: author.into(),
+            kind,
+            file_name: format!("{title}.{format}"),
+            format: format.into(),
+            size: (kind != EntryKind::Folder).then_some(1_843_200),
+        }
+    }
+
+    fn row(entry: RemoteEntry, on_card: bool) -> RemoteRow {
+        RemoteRow { entry, on_card }
+    }
+
+    fn opened(state: &mut AppState, servers: usize) {
+        state.router.navigate_to(ScreenRoute::RemoteLibrary);
+        state.network.wifi_state = WifiConnectionState::Connected;
+        state.remote.show_servers(
+            (0..servers)
+                .map(|index| RemoteServerRow {
+                    name: format!("Jellyfin del soggiorno con un nome lungo {index}"),
+                    kind: ServerKind::Jellyfin,
+                })
+                .collect(),
+            true,
+        );
+        state.remote.take_request();
+    }
+
+    fn browsing(state: &mut AppState, next: Option<usize>) {
+        opened(state, 1);
+        state.remote.show_libraries(
+            0,
+            RemotePage::default(),
+            vec![row(entry("l", "Libri", "", EntryKind::Folder, ""), false)],
+        );
+        let mut rows = vec![
+            row(
+                entry(
+                    "f",
+                    "Una cartella dal nome davvero molto lungo",
+                    "",
+                    EntryKind::Folder,
+                    "",
+                ),
+                false,
+            ),
+            row(
+                entry(
+                    "b",
+                    "Il nome della rosa, edizione annotata con un titolo lunghissimo",
+                    "Umberto Eco",
+                    EntryKind::Book,
+                    "epub",
+                ),
+                true,
+            ),
+            row(
+                entry("p", "Manuale", "Autore", EntryKind::Book, "pdf"),
+                false,
+            ),
+        ];
+        for track in 1..=9 {
+            rows.push(row(
+                entry(
+                    &format!("t{track}"),
+                    &format!("{track:02} - Capitolo {track}"),
+                    "Frank Herbert",
+                    EntryKind::Audio,
+                    "mp3",
+                ),
+                false,
+            ));
+        }
+        state.remote.show_folder(
+            "dune".into(),
+            "Dune, audiolibro integrale letto da un attore".into(),
+            RemotePage {
+                entries: Vec::new(),
+                next_start: next,
+            },
+            rows,
+        );
+    }
+
+    add(
+        "remote-loading",
+        Box::new(|state| {
+            state.router.navigate_to(ScreenRoute::RemoteLibrary);
+            state.remote.open();
+        }),
+    );
+    add(
+        "remote-no-servers",
+        Box::new(|state| {
+            state.router.navigate_to(ScreenRoute::RemoteLibrary);
+            state.remote.show_servers(Vec::new(), true);
+        }),
+    );
+    add(
+        "remote-offline",
+        Box::new(|state| {
+            opened(state, 0);
+            state.remote.show_servers(
+                vec![RemoteServerRow {
+                    name: "Casa".into(),
+                    kind: ServerKind::Jellyfin,
+                }],
+                false,
+            );
+        }),
+    );
+    add(
+        "remote-servers",
+        Box::new(|state| {
+            opened(state, 6);
+            state.remote.server_selected = 5;
+        }),
+    );
+    add(
+        "remote-empty-root",
+        Box::new(|state| {
+            opened(state, 1);
+            state
+                .remote
+                .show_libraries(0, RemotePage::default(), Vec::new());
+        }),
+    );
+    add("remote-browse", Box::new(|state| browsing(state, None)));
+    add(
+        "remote-browse-more",
+        Box::new(|state| {
+            browsing(state, Some(40));
+            for _ in 0..9 {
+                state.apply(crate::buttons::ButtonEvent::Down);
+            }
+        }),
+    );
+    add(
+        "remote-confirm-book",
+        Box::new(|state| {
+            browsing(state, None);
+            state.remote.view = RemoteView::Confirm(DownloadChoice::Entry(entry(
+                "b",
+                "Il nome della rosa, edizione annotata con un titolo lunghissimo",
+                "Umberto Eco e un coautore dal nome lungo",
+                EntryKind::Book,
+                "epub",
+            )));
+        }),
+    );
+    add(
+        "remote-confirm-folder",
+        Box::new(|state| {
+            browsing(state, Some(40));
+            state.apply(crate::buttons::ButtonEvent::Select);
+        }),
+    );
+    for (name, files) in [("one", 1_usize), ("tracks", 14)] {
+        add(
+            &format!("remote-downloading-{name}"),
+            Box::new(move |state| {
+                browsing(state, None);
+                state.remote.show_progress(
+                    "Dune, audiolibro integrale letto da un attore",
+                    DownloadProgress {
+                        file: 3,
+                        files,
+                        received: 3_500_000,
+                        total: Some(12_400_000),
+                    },
+                );
+            }),
+        );
+    }
+    add(
+        "remote-done",
+        Box::new(|state| {
+            browsing(state, None);
+            state.remote.show_done(
+                "Dune, audiolibro integrale letto da un attore",
+                DownloadedInto::Audiobooks,
+                14,
+            );
+        }),
+    );
+    add(
+        "remote-unsupported",
+        Box::new(|state| {
+            browsing(state, None);
+            state.remote.view = RemoteView::Unsupported("PDF".into());
+        }),
+    );
+    let errors = [
+        RemoteError::Offline,
+        RemoteError::MissingCredentials,
+        RemoteError::Unauthorized,
+        RemoteError::Forbidden,
+        RemoteError::NotFound,
+        RemoteError::UntrustedCertificate(None),
+        RemoteError::CertificateChanged(None),
+        RemoteError::Status(502),
+        RemoteError::Network(LONG_ERROR.into()),
+        RemoteError::Parse(LONG_ERROR.into()),
+        RemoteError::TooLarge,
+        RemoteError::NoSpace {
+            needed: 734_003_200,
+            free: 12_582_912,
+        },
+        RemoteError::Card(LONG_ERROR.into()),
+        RemoteError::Cancelled,
+    ];
+    for (index, error) in errors.into_iter().enumerate() {
+        add(
+            &format!("remote-error-{index}"),
+            Box::new(move |state| {
+                browsing(state, None);
+                state.remote.show_error(error.clone());
+            }),
+        );
+    }
 }
 
 fn save_png(frame: &FrameBuffer, orientation: DisplayOrientation, path: &std::path::Path) {

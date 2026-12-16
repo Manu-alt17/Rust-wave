@@ -1,6 +1,6 @@
 # Rustmix Wave user guide
 
-This guide describes version 1.5.1 (1.5.0 with a fix), published as stable from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
+This guide describes version 1.6.0-beta.1, published on the `beta` branch on top of 1.5.1, the stable release from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
 
 Images named `rendered-*.png` are drawn by the firmware's own renderer and match the panel pixel for pixel; the `*.jpg` photographs predate the merge. See [`screenshots/README.md`](../screenshots/README.md).
 
@@ -50,7 +50,7 @@ The **Continua** (Continue reading) card at the top shows the book being read: i
 | Libreria (Library) | Your books |
 | Audiolibri (Audiobooks) | Your audiobooks |
 | Stats (Statistics) | Reading statistics |
-| Carica (Upload) | Copy files onto the card: over Wi-Fi from a browser, or with the USB cable |
+| Carica (Upload) | Copy files onto the card: over Wi-Fi from a browser, with the USB cable, or from a home server |
 | Opzioni (Settings) | Device settings, and the microSD browser |
 
 ## 2. Library
@@ -131,14 +131,15 @@ Below the chart, whatever the period: the time read today, the streak of consecu
 
 <img src="../screenshots/rendered-upload.png" width="360" alt="Upload">
 
-**Carica** offers the two ways of copying files onto the card, side by side; under them the screen says what the selected one does. UP and DOWN move between them, SELECT opens it, BOOT goes back.
+**Carica** offers three ways of copying files onto the card, side by side; under them the screen says what the selected one does. UP and DOWN move between them, SELECT opens it, BOOT goes back.
 
 - **Wi-Fi**: from a browser, without a cable. Described below.
 - **Cavo USB** (USB cable): the microSD as a USB disk on a computer, the quickest way for many or large files. See section 9.
+- **Server**: books and audiobooks downloaded from a Jellyfin or Emby server at home. See "From a server" below.
 
 <img src="../screenshots/rendered-wifi-transfer.png" width="360" alt="Wi-Fi transfer">
 
-With a Wi-Fi network configured, the screen shows the address to open in a browser on the same network (or a QR code that opens it). The page asks for no code: it is reachable by anyone on that network while the Upload screen is open, and closes when you leave it or after ten minutes in which nobody uses it. It speaks the device's language. The header says whether the device still answers and how much space is free: **Non collegato** (Not connected) almost always means that the Wi-Fi screen was left on the device. The screen says so under its button, and Upload reads **Pagina Wi-Fi chiusa** when you come back to it; open Wi-Fi again and tap **Riprova** in the page. Configuration files (`WIFI.TXT`, `CLOCK.TXT`, `DISPLAY.TXT`) are protected.
+With a Wi-Fi network configured, the screen shows the address to open in a browser on the same network (or a QR code that opens it). The page asks for no code: it is reachable by anyone on that network while the Upload screen is open, and closes when you leave it or after ten minutes in which nobody uses it. It speaks the device's language. The header says whether the device still answers and how much space is free: **Non collegato** (Not connected) almost always means that the Wi-Fi screen was left on the device. The screen says so under its button, and Upload reads **Pagina Wi-Fi chiusa** when you come back to it; open Wi-Fi again and tap **Riprova** in the page. Configuration files (`WIFI.TXT`, `CLOCK.TXT`, `DISPLAY.TXT`, `SERVERS.TXT`) are protected.
 
 | Tab | What it does |
 | --- | --- |
@@ -147,12 +148,32 @@ With a Wi-Fi network configured, the screen shows the address to open in a brows
 | Sfondi (Wallpapers) | Make a sleep image from any picture |
 | File (Files) | The whole card as a file explorer |
 | Wi-Fi | Saved networks, and nearby ones when on the device's hotspot |
+| Server | The home servers the device downloads from: add, change, test, delete |
 
 **Files.** A tap opens a folder, or previews a text or a picture; the three dots open a row's actions: download, rename, move to another folder, delete. A long press starts a selection, with a bar to download, move or delete several things at once. On a computer: click to select, double click to open, right click for the menu, F2 to rename, Del to delete, and drag a row onto a folder to move it or files from the computer to upload them. Deleting shows **Annulla** (Undo) for six seconds. The device's own files and folders are hidden until you ask to see them. A file over 64 MB is refused before it is sent: use the USB cable for those.
 
 **Wallpapers.** Choose a picture from the phone or computer, or paste or drag in one copied elsewhere. Without one at hand, **Cercala su Google** opens Google's picture search in another tab: save the picture you like, then choose it. Then drag it and zoom (two fingers, the mouse wheel or the slider) inside the upright frame, which is the screen as you hold the device. **Come si vedrà** shows the black and white result; **Salva sfondo** stores it in `Wallpapers`. The page turns the image for the panel, sets the contrast and names the file by itself. The Google link is not shown on the device's own hotspot, where the phone has no Internet. **In standby mostra** sets the sleep screen from the page, the same four choices as Settings → Schermo: the wallpapers one after the other, at random, always the same one, or the cover of the book being read. Under **Sfondi sul dispositivo** every wallpaper can be downloaded, deleted, or kept in standby all the time with **Usa come fisso**, which also sets "always the same one"; the one kept is marked **Sfondo fisso**.
 
 Without a Wi-Fi network, the device opens its own hotspot and shows a QR code: join it with a phone, and the setup page opens by itself, to add networks (up to 8) and passwords with the phone's keyboard.
+
+### From a server
+
+<img src="../screenshots/rendered-remote-library.png" width="360" alt="From a server">
+
+**Server** lists the books and audiobooks of a **Jellyfin** or **Emby** server on the home network and downloads the one chosen onto the card, over Wi-Fi. Plex, a NAS (WebDAV), Audiobookshelf and OPDS servers are planned.
+
+**Adding a server.** On the Wi-Fi page, tab **Server**, **Aggiungi un server** (Add a server): a name, the address (`192.168.1.10:8096`, or `https://` and the server's name) and how the device signs in, with either:
+
+- an **API key**: in Jellyfin, Dashboard → API Keys → +; or
+- a **user and password**: the device signs in and keeps the session it receives; the password stays saved, to sign in again when the session expires. In Jellyfin the user needs **Allow media downloading** (Dashboard → Users → the user → Consenti il download dei contenuti multimediali), or every download is refused.
+
+An address without `https://` works only on the home network (192.168…, 10…, 172.16–31…, a name ending in `.local` or `.lan`): over the Internet the password would travel in the clear. Up to 6 servers. Passwords, keys and sessions are never shown again by the page: leaving one empty while editing keeps the saved one.
+
+**Prova** (Test) connects and says how many book libraries it found. Most home servers use HTTPS with a certificate of their own that no one has signed: the device then shows its **fingerprint**, which you can compare with the one the browser shows for the server, and **Fidati di questo certificato** (Trust this certificate) stores it. From then on the device connects to that server only with that certificate; if it changes, it refuses and says so (trust the new one after renewing it yourself).
+
+**On the device.** With one server the device opens it at once, otherwise it asks which. The first list holds the server's book libraries (in Jellyfin, those of type "Books"); SELECT opens a library or folder, BOOT goes back up. Every row shows author, format and size, and says **sulla scheda** (on the card) when a file of that name is already there, or **non supportato** (not supported) for formats the device cannot open (it reads EPUB, TXT and MP3; PDF, MOBI, CBZ, M4B are listed but not downloaded). The list loads more as you scroll past its end.
+
+SELECT on a book asks to confirm and shows where it goes: books into `Books`, an MP3 into `Audiobooks`. In a folder holding at least two MP3 tracks the first row, **Scarica tutto l'audiolibro**, downloads every track into one folder of `Audiobooks`, which the device then plays as one audiobook in the order of the file names. The download shows a bar and the megabytes; BOOT cancels it. Nothing on the card is overwritten: a file whose name is taken gets a number, `Dune (2).epub`. A download cut short, by BOOT, the network or a full card, leaves nothing half-written; the space is checked before it starts. The device does not go to standby while downloading, and the new books are in the Library and Audiobooks as soon as it ends.
 
 ## 7. Files
 
@@ -182,7 +203,7 @@ The sleep screen is what stays on the glass during standby: the images in the `W
 
 Rete lists the connection state and four actions. **Configura da telefono** opens the portal of section 6. **Reti salvate** lists the saved networks, the connected one marked: SELECT on a network opens a menu to connect to it or forget it. If it cannot be joined, the Network screen says so and the device goes back to the saved networks by itself. **Riprova connessione** tries the saved networks again, and **Dettagli** shows the time synchronization and the last error.
 
-Update shows the installed version and the channel. **Stabile** follows the latest stable release; **Beta** the highest version among the recent releases, pre-releases included, so a newer stable release reaches it too. UP and DOWN move between the action and the channel: SELECT on the channel switches it and checks; SELECT on the action checks again, or installs the update found, after a second SELECT to confirm. This firmware is a stable release (`1.5.1`): it follows Stable until the channel is changed, a device that had chosen Beta keeps it, and the choice is kept in `System/UPDATE.TXT`. Back on Stable the device never installs an older firmware: it waits for a stable release newer than the one it runs.
+Update shows the installed version and the channel. **Stabile** follows the latest stable release; **Beta** the highest version among the recent releases, pre-releases included, so a newer stable release reaches it too. UP and DOWN move between the action and the channel: SELECT on the channel switches it and checks; SELECT on the action checks again, or installs the update found, after a second SELECT to confirm. This firmware is a beta (`1.6.0-beta.1`): it follows Beta until the channel is changed, and the choice is kept in `System/UPDATE.TXT`. Back on Stable the device never installs an older firmware: it waits for a stable release newer than the one it runs.
 
 While an update downloads, the screen shows a bar with the percentage and the megabytes received, redrawn every 10%.
 

@@ -26,6 +26,7 @@ use super::{
     audiobooks::AudiobookUiState,
     display::{DisplayPreferences, SleepScreenMode},
     menu::{category_entries, category_index, home_entries, CATEGORY_COUNT, MAIN_CATEGORY_COUNT},
+    remote::{RemoteBack, RemoteUiState, RemoteView},
     router::{ScreenRoute, ScreenRouter},
     setup::{SetupOutcome, SetupUiState},
     sleep_picker::SleepPickerState,
@@ -45,9 +46,11 @@ pub const NETWORK_ACTION_COUNT: usize = 4;
 /// Rows of the Software Update screen: the action the current state offers
 /// (check, install, retry...) and the release channel.
 pub const OTA_ACTION_COUNT: usize = 2;
-/// Ways of copying files offered by the Upload screen: the Wi-Fi portal and
-/// the USB cable.
-pub const UPLOAD_ACTION_COUNT: usize = 2;
+/// Ways of copying files offered by the Upload screen: the Wi-Fi portal,
+/// the USB cable and a server.
+pub const UPLOAD_ACTION_COUNT: usize = 3;
+/// The Upload tile that opens "From a server".
+pub const UPLOAD_SERVER_ACTION: usize = 2;
 /// Rows of the Info screen: the next page and "Restore settings".
 pub const INFO_ACTION_COUNT: usize = 2;
 /// Rows of the warning shown when the microSD cannot be read: restart, or
@@ -142,8 +145,10 @@ pub struct AppState {
     pub usb_disk: UsbDiskPhase,
     usb_disk_request: bool,
     /// Selected way of copying files on the Upload screen: 0 the Wi-Fi
-    /// portal, 1 the USB cable.
+    /// portal, 1 the USB cable, 2 a server.
     pub upload_selected: usize,
+    /// Upload > From a server.
+    pub remote: RemoteUiState,
     /// Audiobook library, player and saved listening positions.
     pub audiobooks: AudiobookUiState,
     /// Global display-maintenance menu opened by a physical Power long press.
@@ -246,6 +251,7 @@ impl Default for AppState {
             usb_disk: UsbDiskPhase::Idle,
             usb_disk_request: false,
             upload_selected: 0,
+            remote: RemoteUiState::default(),
             power_key_menu: PowerKeyMenuUiState::default(),
             power_key_menu_return_route: ScreenRoute::Home,
             power_key_manual_refresh_requested: false,
@@ -357,6 +363,16 @@ impl AppState {
             self.audiobooks.apply_player(event);
         } else if route == ScreenRoute::Upload {
             self.apply_upload(event);
+        } else if route == ScreenRoute::RemoteLibrary {
+            if event == ButtonEvent::Select {
+                self.note_select_press();
+            }
+            // SELECT on a failure acts as BOOT, which may leave the screen.
+            if event == ButtonEvent::Select && matches!(self.remote.view, RemoteView::Failed(_)) {
+                self.back();
+            } else {
+                self.remote.apply(event);
+            }
         } else if route == ScreenRoute::ReadingStats {
             self.apply_reading_stats(event);
         } else if route == ScreenRoute::UsbDisk {
@@ -640,12 +656,17 @@ impl AppState {
             }
             ButtonEvent::Select => {
                 self.note_select_press();
-                if self.upload_selected == 0 {
-                    self.request_wifi_transfer_start();
-                    self.wifi_transfer_return_route = ScreenRoute::Upload;
-                    self.router.navigate_to(ScreenRoute::WifiTransfer);
-                } else {
-                    self.open_usb_disk();
+                match self.upload_selected {
+                    0 => {
+                        self.request_wifi_transfer_start();
+                        self.wifi_transfer_return_route = ScreenRoute::Upload;
+                        self.router.navigate_to(ScreenRoute::WifiTransfer);
+                    }
+                    UPLOAD_SERVER_ACTION => {
+                        self.remote.open();
+                        self.router.navigate_to(ScreenRoute::RemoteLibrary);
+                    }
+                    _ => self.open_usb_disk(),
                 }
             }
         }
@@ -1494,6 +1515,11 @@ impl AppState {
         }
         if self.router.current() == ScreenRoute::Upload {
             self.wifi_page_closed_notice = false;
+        }
+        if self.router.current() == ScreenRoute::RemoteLibrary
+            && self.remote.back() == RemoteBack::Stayed
+        {
+            return;
         }
         if self.router.current() == ScreenRoute::WifiTransfer {
             self.leave_wifi_transfer();
@@ -2625,11 +2651,23 @@ mod tests {
         state.usb_disk = crate::usb_disk::UsbDiskPhase::NoCard;
         state.back();
         assert_eq!(state.active_route(), ScreenRoute::Upload);
-        // The rocker wraps between the two.
+        // The rocker wraps among the three.
+        state.apply(ButtonEvent::Down);
+        assert_eq!(state.upload_selected, 2);
         state.apply(ButtonEvent::Down);
         assert_eq!(state.upload_selected, 0);
         state.apply(ButtonEvent::Up);
-        assert_eq!(state.upload_selected, 1);
+        assert_eq!(state.upload_selected, 2);
+        // A server: the screen opens and asks for the saved servers.
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.active_route(), ScreenRoute::RemoteLibrary);
+        assert_eq!(
+            state.remote.take_request(),
+            Some(crate::app::remote::RemoteRequest::LoadServers)
+        );
+        state.remote.show_servers(Vec::new(), true);
+        state.back();
+        assert_eq!(state.active_route(), ScreenRoute::Upload);
         state.back();
         assert_eq!(state.active_route(), ScreenRoute::Home);
     }

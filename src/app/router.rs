@@ -45,6 +45,8 @@ pub enum ScreenRoute {
     Upload,
     WifiTransfer,
     UsbDisk,
+    /// Upload's "From a server": books and audiobooks from Jellyfin or Emby.
+    RemoteLibrary,
     /// The first-run pages: shown once on a new card, and from Settings.
     Setup,
     /// Shown at power-on when the microSD is missing or cannot be read.
@@ -91,6 +93,7 @@ impl ScreenRoute {
             Self::Upload => "Upload",
             Self::WifiTransfer => "Wi-Fi Transfer",
             Self::UsbDisk => "Connect to PC",
+            Self::RemoteLibrary => "From a server",
             Self::Setup => "First steps",
             Self::CardWarning => "Memory card",
         }
@@ -149,6 +152,7 @@ impl ScreenRoute {
                 Self::Upload => "Carica",
                 Self::WifiTransfer => "Trasferimento Wi-Fi",
                 Self::UsbDisk => "Collega al PC",
+                Self::RemoteLibrary => "Dal server",
                 Self::Setup => "Primi passi",
                 Self::CardWarning => "Scheda di memoria",
             },
@@ -194,6 +198,7 @@ impl ScreenRoute {
             Self::Upload => "upload",
             Self::WifiTransfer => "wifi-transfer",
             Self::UsbDisk => "usb-disk",
+            Self::RemoteLibrary => "remote-library",
             Self::Setup => "setup",
             Self::CardWarning => "card-warning",
         }
@@ -259,7 +264,7 @@ impl ScreenRoute {
             // Both ways of copying files hang off the Upload chooser. The
             // portal can also be opened from Network, which it then goes
             // back to (see `AppState::wifi_transfer_return_route`).
-            Self::WifiTransfer | Self::UsbDisk => Some(Self::Upload),
+            Self::WifiTransfer | Self::UsbDisk | Self::RemoteLibrary => Some(Self::Upload),
         }
     }
 
@@ -333,6 +338,10 @@ mod tests {
             Some(ScreenRoute::Upload)
         );
         assert_eq!(ScreenRoute::UsbDisk.parent(), Some(ScreenRoute::Upload));
+        assert_eq!(
+            ScreenRoute::RemoteLibrary.parent(),
+            Some(ScreenRoute::Upload)
+        );
         assert_eq!(ScreenRoute::Setup.parent(), Some(ScreenRoute::Settings));
         assert_eq!(ScreenRoute::CardWarning.parent(), Some(ScreenRoute::Home));
         assert_eq!(

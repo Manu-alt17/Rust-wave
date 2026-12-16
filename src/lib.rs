@@ -42,6 +42,7 @@ pub mod power_profile;
 pub mod reader;
 pub mod reading_stats;
 pub mod regional;
+pub mod remote_library;
 pub mod rtc;
 pub mod runtime_memory;
 pub mod runtime_worker;

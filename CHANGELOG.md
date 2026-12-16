@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.0-beta.1 — Books from a home server
+
+Upload → **Server**: the device lists the books and audiobooks of a Jellyfin or Emby server and downloads them onto the card over Wi-Fi. The first of the planned sources; a NAS over WebDAV, Plex, Audiobookshelf and OPDS servers follow.
+
+- **Upload** has a third tile, **Server**. With one server saved it opens at once; the book libraries come first, then folders, with author, format, size, "on the card" and "not supported" on each row, more rows loaded as the list scrolls. SELECT on a book asks to confirm and downloads it into `Books`, an MP3 into `Audiobooks`; a folder of MP3 tracks offers to download them all as one audiobook in a folder of `Audiobooks`. A bar shows the progress and BOOT cancels. Nothing is overwritten (`name (2).ext`), the free space is checked, and a download that fails or is cancelled leaves nothing half-written (each file is written as `.part` and renamed at the end). No standby while downloading. Only EPUB, TXT and MP3 are downloaded; other formats are listed as not supported.
+- **Wi-Fi page, tab Server**: add, change and delete servers (up to 6) with an API key or a user and password, saved in `System/SERVERS.TXT`. Secrets never travel back to the page: a field left empty keeps the saved value. **Test** connects from the device and reports the libraries found, or a missing download permission, a refused login, an address that does not answer.
+- **Certificates**: a server with a public certificate is checked against the usual authorities. A home server's own certificate shows its SHA-256 fingerprint on the page, and **Trust** pins it: from then on the device accepts only that certificate for that server, and refuses with a message if it changes. Plain `http://` is accepted only for addresses of the home network.
+- **Jellyfin and Emby**: login with `AuthenticateByName` (the session is kept, and renewed once if the server drops it) or an API key; libraries of type Books; downloads through `/Items/{id}/Download`, which needs the user's "Allow media downloading".
+- The Wi-Fi page also refuses the temporary and backup copies a save leaves for a moment (`WIFI.TMP`, `WIFI.BAK`, and the same for the other settings files), which hold the same secrets as the files.
+
 ## v1.5.1 — Audiobooks find their place again
 
 A fix to v1.5.0, for every device that has it:

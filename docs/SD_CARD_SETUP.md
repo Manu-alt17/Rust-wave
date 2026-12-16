@@ -8,6 +8,7 @@ Use a FAT-formatted microSD (FAT32 for cards up to 32 GB; exFAT is not supported
 /Wallpapers/      sleep images: *.BMP
 /System/          the device's own files
   WIFI.TXT        saved Wi-Fi networks
+  SERVERS.TXT     home servers for Carica → Server (written by the Wi-Fi page)
   CLOCK.TXT       time zone and interface language
   DISPLAY.TXT     interface text size, sleep screen, automatic standby
   APPS/DICT/      dictionary pack for the in-reader lookup (optional)
@@ -80,6 +81,24 @@ ntp_server=pool.ntp.org
 ```
 
 Networks are tried in order at boot; with more than one, those in range are tried first. A single unnumbered `ssid=` / `password=` pair works as `ssid1=` / `password1=`. `timezone` is `Europe/Rome` (the default), `America/New_York` or `UTC`. Do not commit real credentials.
+
+## Home servers
+
+Carica → Server downloads from the servers in `/System/SERVERS.TXT`. They are added from the Wi-Fi page, tab Server, which also tests them and trusts a server's own certificate; the file can be written by hand as well:
+
+```text
+kind1=jellyfin
+name1=Casa
+url1=192.168.1.10:8096
+apikey1=YOUR_API_KEY
+kind2=jellyfin
+name2=Fuori casa
+url2=https://media.example.org
+user2=anna
+password2=YOUR_PASSWORD
+```
+
+`kind` is `jellyfin` (Emby too). `url` without a scheme means `http://` for an address of the home network and `https://` for any other; `http://` outside the home network is refused. Either `apikey` or `user` with `password`. The device adds `token` and `userid` after the first login (the session it keeps) and `cert`, the SHA-256 fingerprint of a certificate trusted from the page. Up to 6 servers. The file holds secrets: the Wi-Fi page never serves or shows it. Do not commit real credentials.
 
 ## Clock and language
 
