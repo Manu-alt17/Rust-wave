@@ -5065,6 +5065,26 @@ fn friendly_worker_start_error(error: &str) -> String {
 }
 
 #[must_use]
+/// The [`ReaderBook`] for a file on the card, as a library scan would see
+/// it, with an empty title: what keys its cover cache entries.
+pub fn reader_book_for_file(path: &Path) -> std::io::Result<ReaderBook> {
+    let format = book_format_from_path(path)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a book"))?;
+    let metadata = fs::metadata(path)?;
+    let modified_seconds = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs());
+    Ok(ReaderBook {
+        path: path.to_string_lossy().into_owned(),
+        title: String::new(),
+        format,
+        size_bytes: metadata.len(),
+        modified_seconds,
+    })
+}
+
 pub fn book_format_from_path(path: &Path) -> Option<BookFormat> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {

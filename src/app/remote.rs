@@ -5,18 +5,35 @@
 //! [`RemoteRequest`] for the runtime owner in main.rs, which carries it out
 //! and hands the result back through the `show_*` methods. Meanwhile the
 //! screen reads "Loading...".
+//!
+//! The list is a grid of covers like the Library's. The covers arrive one
+//! at a time after the list ([`RemoteUiState::next_missing_cover`], asked
+//! by the runtime owner whenever the network is free), so the list never
+//! waits for them.
+
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     buttons::ButtonEvent,
+    cover_cache::CachedThumbnail,
     remote_library::{
         config::ServerKind,
-        model::{EntryKind, RemoteEntry, RemotePage},
+        model::{EntryKind, RemoteDetails, RemoteEntry, RemotePage},
         DownloadProgress, RemoteError,
     },
 };
 
-/// Rows of a list shown at a time.
-pub const REMOTE_ROWS_PER_PAGE: usize = 7;
+/// Cells of the cover grid shown at a time: two rows of two.
+pub const REMOTE_ROWS_PER_PAGE: usize = 4;
+/// Covers kept in memory: about 6.5 KB each.
+const MAX_COVERS: usize = 60;
+
+/// The key of an entry's cover: its id and the server's tag for the
+/// picture.
+#[must_use]
+pub fn cover_key(entry: &RemoteEntry) -> String {
+    format!("{}/{}", entry.id, entry.cover)
+}
 
 /// One saved server, as the list of servers shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,6 +130,11 @@ pub enum RemoteRequest {
     /// The next page of the folder on screen.
     LoadMore,
     Download(DownloadChoice),
+    /// The details of the entry being confirmed: description, narrator.
+    /// Asked without leaving the confirmation.
+    Details {
+        id: String,
+    },
 }
 
 /// Where a finished download went.
@@ -138,6 +160,8 @@ pub enum RemoteView {
     Downloading {
         title: String,
         progress: DownloadProgress,
+        /// Average speed so far, KB/s.
+        kbps: u32,
     },
     Done {
         title: String,
@@ -159,6 +183,18 @@ pub struct RemoteUiState {
     pub server: Option<usize>,
     /// From the libraries down to the folder on screen.
     pub levels: Vec<RemoteLevel>,
+    /// The details of the entry being confirmed, once they arrive.
+    pub details: Option<RemoteDetails>,
+    /// Covers already made, by [`cover_key`], and the order they came in.
+    pub covers: HashMap<String, CachedThumbnail>,
+    cover_order: VecDeque<String>,
+    /// Covers the server could not give: not asked again.
+    covers_failed: HashSet<String>,
+    /// BOOT on the download screen: the runtime owner stops the download.
+    cancel_requested: bool,
+    /// A download running in the background, as the Wi-Fi screen shows it:
+    /// one started from the page.
+    pub background_download: Option<String>,
     request: Option<RemoteRequest>,
 }
 
@@ -170,6 +206,12 @@ impl Default for RemoteUiState {
             server_selected: 0,
             server: None,
             levels: Vec::new(),
+            details: None,
+            covers: HashMap::new(),
+            cover_order: VecDeque::new(),
+            covers_failed: HashSet::new(),
+            cancel_requested: false,
+            background_download: None,
             request: None,
         }
     }
@@ -187,7 +229,9 @@ pub enum RemoteBack {
 impl RemoteUiState {
     /// Entering the screen: start from the saved servers.
     pub fn open(&mut self) {
+        let background_download = self.background_download.take();
         *self = Self::default();
+        self.background_download = background_download;
         self.request = Some(RemoteRequest::LoadServers);
     }
 
@@ -268,10 +312,11 @@ impl RemoteUiState {
         self.view = RemoteView::Browse;
     }
 
-    pub fn show_progress(&mut self, title: &str, progress: DownloadProgress) {
+    pub fn show_progress(&mut self, title: &str, progress: DownloadProgress, kbps: u32) {
         self.view = RemoteView::Downloading {
             title: title.to_string(),
             progress,
+            kbps,
         };
     }
 
@@ -285,6 +330,92 @@ impl RemoteUiState {
 
     pub fn show_error(&mut self, error: RemoteError) {
         self.view = RemoteView::Failed(error);
+    }
+
+    /// A download ended without finishing: cancelled goes back to the
+    /// list, anything else is explained.
+    pub fn show_download_failed(&mut self, error: RemoteError) {
+        if error == RemoteError::Cancelled {
+            self.view = RemoteView::Browse;
+        } else {
+            self.show_error(error);
+        }
+    }
+
+    /// Details arrived; kept only if the same entry is still being
+    /// confirmed.
+    pub fn show_details(&mut self, details: RemoteDetails) {
+        if let RemoteView::Confirm(DownloadChoice::Entry(entry)) = &self.view {
+            if entry.id == details.entry.id {
+                self.details = Some(details);
+            }
+        }
+    }
+
+    /// BOOT pressed while downloading: taken once by the runtime owner.
+    pub fn take_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_requested)
+    }
+
+    /// The entries in the cells on screen, in order.
+    #[must_use]
+    pub fn visible_entries(&self) -> Vec<&RemoteEntry> {
+        let Some(level) = self.current_level() else {
+            return Vec::new();
+        };
+        let count = level.row_count();
+        if count == 0 {
+            return Vec::new();
+        }
+        let first = level.selected / REMOTE_ROWS_PER_PAGE * REMOTE_ROWS_PER_PAGE;
+        let end = (first + REMOTE_ROWS_PER_PAGE).min(count);
+        (first..end)
+            .filter_map(|index| level.row(index))
+            .map(|row| &row.entry)
+            .collect()
+    }
+
+    /// The first cell on screen whose cover the server has and the reader
+    /// has not made yet; `None` when the list is not on screen.
+    #[must_use]
+    pub fn next_missing_cover(&self) -> Option<RemoteEntry> {
+        if self.view != RemoteView::Browse {
+            return None;
+        }
+        self.visible_entries()
+            .into_iter()
+            .filter(|entry| !entry.cover.is_empty())
+            .find(|entry| {
+                let key = cover_key(entry);
+                !self.covers.contains_key(&key) && !self.covers_failed.contains(&key)
+            })
+            .cloned()
+    }
+
+    /// A cover arrived, or could not be had (`None`).
+    pub fn store_cover(&mut self, entry: &RemoteEntry, cover: Option<CachedThumbnail>) {
+        let key = cover_key(entry);
+        let Some(cover) = cover else {
+            self.covers_failed.insert(key);
+            return;
+        };
+        if self.covers.insert(key.clone(), cover).is_none() {
+            self.cover_order.push_back(key);
+        }
+        while self.cover_order.len() > MAX_COVERS {
+            if let Some(oldest) = self.cover_order.pop_front() {
+                self.covers.remove(&oldest);
+            }
+        }
+    }
+
+    /// The cover of `entry`, when made.
+    #[must_use]
+    pub fn cover(&self, entry: &RemoteEntry) -> Option<&CachedThumbnail> {
+        if entry.cover.is_empty() {
+            return None;
+        }
+        self.covers.get(&cover_key(entry))
     }
 
     /// Mark rows as on the card after a download, without reloading.
@@ -380,6 +511,10 @@ impl RemoteUiState {
                         title: entry.title,
                     });
                 } else if entry.is_supported() {
+                    self.details = None;
+                    self.request = Some(RemoteRequest::Details {
+                        id: entry.id.clone(),
+                    });
                     self.view = RemoteView::Confirm(DownloadChoice::Entry(entry));
                 } else {
                     self.view = RemoteView::Unsupported(entry.format_label());
@@ -396,7 +531,10 @@ impl RemoteUiState {
                 RemoteBack::Stayed
             }
             // The download screen's BOOT cancels, in the runtime owner.
-            RemoteView::Downloading { .. } => RemoteBack::Stayed,
+            RemoteView::Downloading { .. } => {
+                self.cancel_requested = true;
+                RemoteBack::Stayed
+            }
             RemoteView::Browse | RemoteView::Failed(_) => {
                 if matches!(self.view, RemoteView::Failed(_)) && !self.levels.is_empty() {
                     // A failed step leaves the list it started from.
@@ -437,7 +575,7 @@ mod tests {
                 kind,
                 file_name: format!("{id}.{format}"),
                 format: format.into(),
-                size: None,
+                ..RemoteEntry::default()
             },
             on_card: false,
         }
@@ -516,6 +654,17 @@ mod tests {
             panic!("expected a confirmation, got {:?}", state.view);
         };
         assert_eq!(chosen.id, "a");
+        // The details are asked without leaving the confirmation.
+        assert_eq!(
+            state.take_request(),
+            Some(RemoteRequest::Details { id: "a".into() })
+        );
+        state.show_details(RemoteDetails {
+            entry: chosen.clone(),
+            overview: "Trama".into(),
+            ..RemoteDetails::default()
+        });
+        assert_eq!(state.details.as_ref().unwrap().overview, "Trama");
         state.apply(ButtonEvent::Select);
         assert!(matches!(
             state.take_request(),
@@ -586,6 +735,53 @@ mod tests {
         assert_eq!(state.current_level().unwrap().selected, 2);
         state.apply(ButtonEvent::Down);
         assert_eq!(state.current_level().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn covers_are_asked_for_the_cells_on_screen_once() {
+        let mut state = RemoteUiState::default();
+        state.show_servers(servers(1), true);
+        state.take_request();
+        let mut rows: Vec<RemoteRow> = (0..6)
+            .map(|index| entry(&index.to_string(), EntryKind::Book, "epub"))
+            .collect();
+        for row in &mut rows[1..] {
+            row.entry.cover = "tag".into();
+        }
+        state.show_libraries(0, page(None), rows);
+        let first = state.next_missing_cover().unwrap();
+        assert_eq!(first.id, "1");
+        state.store_cover(&first, None);
+        let second = state.next_missing_cover().unwrap();
+        assert_eq!(second.id, "2");
+        let thumbnail = CachedThumbnail {
+            width: 1,
+            height: 1,
+            bits: vec![0],
+            placeholder: false,
+        };
+        state.store_cover(&second, Some(thumbnail.clone()));
+        assert!(state.cover(&second).is_some());
+        state.store_cover(&state.next_missing_cover().unwrap(), Some(thumbnail));
+        // Cells 4 and 5 are on the next page.
+        assert_eq!(state.next_missing_cover(), None);
+        for _ in 0..4 {
+            state.apply(ButtonEvent::Down);
+        }
+        assert_eq!(state.next_missing_cover().unwrap().id, "4");
+        state.view = RemoteView::Loading;
+        assert_eq!(state.next_missing_cover(), None);
+    }
+
+    #[test]
+    fn boot_while_downloading_asks_to_cancel_once() {
+        let mut state = RemoteUiState::default();
+        state.show_progress("Dune", DownloadProgress::default(), 0);
+        assert_eq!(state.back(), RemoteBack::Stayed);
+        assert!(state.take_cancel());
+        assert!(!state.take_cancel());
+        state.show_download_failed(RemoteError::Cancelled);
+        assert_eq!(state.view, RemoteView::Browse);
     }
 
     #[test]

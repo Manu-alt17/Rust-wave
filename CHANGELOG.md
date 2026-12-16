@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.6.0-beta.2 — Download from the Wi-Fi page, covers, much faster
+
+- **Faster downloads.** 1.6.0-beta.1 downloaded at about 50 KB/s (32 MB in ten minutes): Wi-Fi stayed in modem sleep, which answers the server only when the radio wakes, and every redraw of the progress stopped the network. Now, while a server is in use, Wi-Fi is fully awake and the CPU at its top clock; the download runs on its own worker while the screen redraws, writes the card in 32 KB blocks, and the TCP receive window is twice as wide. The speed shows on the device, on the page and in the log (`remote-download bytes= ms= kbps=`).
+- **Wi-Fi page, new tab "Dal server"**: the server's libraries and folders as a grid of covers, with title, author, format, size and "on the device"; **search** in a library; a **details card** with the cover, description, author, narrator, year, genres, length and size; **Download to the device**, and a whole folder of MP3 as one audiobook. The device downloads straight from the server onto its card; the page follows the progress and speed and can cancel, and the device's Wi-Fi screen shows it too. One download at a time. Keys and sessions never reach the page: it asks the device for everything, covers included.
+- **On the device**, Upload → Server lists covers in a grid like the Library, and SELECT on a book opens its details (cover, author, narrator, year, genres, format, size, length, description) before downloading. The **Server** tile appears only once a server is saved.
+- **Cover in the Library at once**: an EPUB downloaded from a server that has its cover shows it in the Library without waiting for the book to be opened.
+- Jellyfin lists now carry the cover, year, size and the people of each item (authors, then album artist; narrators); details come from `/Items?ids=` with `Overview` and `Genres`; covers from `/Items/{id}/Images/Primary`, resized by the server.
+- The connection to a server is reused between requests (keep-alive), instead of a new TLS handshake for each list or cover.
+- **Nothing half-downloaded survives a restart.** A download cut short by a reboot, a flat battery or a crash used to leave its `.part` file, and an audiobook of several tracks its folder with the tracks already in, listed as if whole. At boot the device now removes the `.part` files in `Books` and `Audiobooks`, and every folder of tracks still marked as being downloaded (`.download-incomplete`, taken away once the last track is in).
+- A short press of PWR no longer puts the device in standby while a download runs, as the idle timeout already did not: standby is a reboot and would cut it short. A long press still turns the device off.
+
 ## v1.6.0-beta.1 — Books from a home server
 
 Upload → **Server**: the device lists the books and audiobooks of a Jellyfin or Emby server and downloads them onto the card over Wi-Fi. The first of the planned sources; a NAS over WebDAV, Plex, Audiobookshelf and OPDS servers follow.

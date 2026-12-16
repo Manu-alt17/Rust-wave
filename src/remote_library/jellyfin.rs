@@ -13,7 +13,15 @@
 //! - a folder: `GET /Items?parentId=&startIndex=&limit=`, not recursive, so
 //!   any folder layout works;
 //! - a file: `GET /Items/{id}/Download`, which needs the account's "Allow
-//!   media downloading" permission.
+//!   media downloading" permission;
+//! - a search: the same `GET /Items`, recursive, with `searchTerm`;
+//! - one item's details: `GET /Items?ids=`, which every version and an API
+//!   key both accept;
+//! - a cover: `GET /Items/{id}/Images/Primary`, resized by the server.
+//!
+//! Book authors are `People` of kind `Author` (the Bookshelf plugin reads
+//! them from the OPF's `dc:creator`); audio files carry theirs as
+//! `AlbumArtist` or `Artists`.
 //!
 //! Jellyfin does not gather an audiobook of several files into one item: a
 //! folder of MP3 tracks lists as a folder, which the reader downloads whole.
@@ -22,7 +30,9 @@ use serde_json::Value;
 
 use super::{
     config::ServerConfig,
-    model::{extension_of, file_name_of, EntryKind, RemoteEntry, RemotePage},
+    model::{
+        extension_of, file_name_of, plain_text, EntryKind, RemoteDetails, RemoteEntry, RemotePage,
+    },
     url::encode_component,
     HttpMethod, HttpRequest, RemoteError, Transport,
 };
@@ -35,6 +45,13 @@ const TRACKS_PAGE_SIZE: usize = 200;
 const MAX_TRACKS: usize = 1000;
 /// Largest list response read, in bytes.
 const MAX_LIST_BYTES: usize = 256 * 1024;
+/// Largest cover picture read, in bytes: the server resizes it first.
+const MAX_COVER_BYTES: usize = 512 * 1024;
+/// Fields every list asks for: the file's path (its name and format),
+/// year, people (authors, narrators) and media sources (the size).
+const LIST_FIELDS: &str = "Path,ProductionYear,People,MediaSources";
+/// Item types a search returns: what the reader can list.
+const SEARCH_TYPES: &str = "Book,AudioBook,Audio,Folder,MusicAlbum";
 /// The client name the server's dashboard shows for this device.
 const CLIENT_NAME: &str = "Rustmix Wave";
 const DEVICE_NAME: &str = "Rustmix Wave e-reader";
@@ -240,6 +257,74 @@ impl<'a> JellyfinSession<'a> {
         Ok(tracks)
     }
 
+    /// One page of the items under `library_id`, at any depth, whose name
+    /// matches `query`.
+    pub fn search(
+        &mut self,
+        transport: &mut dyn Transport,
+        library_id: &str,
+        query: &str,
+        start: usize,
+    ) -> Result<RemotePage, RemoteError> {
+        let api_key = self.uses_api_key();
+        let (library_id, query) = (library_id.to_string(), query.to_string());
+        let value = self.get_json(transport, &|user_id: &str| {
+            let mut path = format!(
+                "/Items?parentId={}&recursive=true&searchTerm={}&includeItemTypes={SEARCH_TYPES}&startIndex={start}&limit={PAGE_SIZE}&sortBy=SortName&fields={LIST_FIELDS}&enableImageTypes=Primary&imageTypeLimit=1&enableUserData=false",
+                encode_component(&library_id),
+                encode_component(&query),
+            );
+            if !api_key {
+                path.push_str(&format!("&userId={}", encode_component(user_id)));
+            }
+            path
+        })?;
+        Ok(parse_items(&value, start))
+    }
+
+    /// Everything the server says about one item.
+    pub fn details(
+        &mut self,
+        transport: &mut dyn Transport,
+        item_id: &str,
+    ) -> Result<RemoteDetails, RemoteError> {
+        let api_key = self.uses_api_key();
+        let item_id = item_id.to_string();
+        let value = self.get_json(transport, &|user_id: &str| {
+            let mut path = format!(
+                "/Items?ids={}&fields={LIST_FIELDS},Overview,Genres&enableImageTypes=Primary&imageTypeLimit=1&enableUserData=false",
+                encode_component(&item_id)
+            );
+            if !api_key {
+                path.push_str(&format!("&userId={}", encode_component(user_id)));
+            }
+            path
+        })?;
+        value["Items"]
+            .get(0)
+            .and_then(parse_details)
+            .ok_or(RemoteError::NotFound)
+    }
+
+    /// The request for an item's cover, resized by the server to fill
+    /// `width` x `height` and sent as JPEG. `tag` is the entry's
+    /// [`RemoteEntry::cover`]: the server caches by it.
+    #[must_use]
+    pub fn cover_request(&self, item_id: &str, tag: &str, width: u16, height: u16) -> HttpRequest {
+        let mut request = self.request(
+            HttpMethod::Get,
+            &format!(
+                "/Items/{}/Images/Primary?fillWidth={width}&fillHeight={height}&quality=80&format=Jpg&tag={}",
+                encode_component(item_id),
+                encode_component(tag)
+            ),
+            Vec::new(),
+            MAX_COVER_BYTES,
+        );
+        request.headers.retain(|(name, _)| *name != "Accept");
+        request
+    }
+
     /// The request that downloads an item's original file.
     #[must_use]
     pub fn download_request(&self, item_id: &str) -> HttpRequest {
@@ -269,7 +354,7 @@ fn sanitize_header_value(value: &str) -> String {
 
 fn items_path(user_id: Option<&str>, folder_id: &str, start: usize, limit: usize) -> String {
     let mut path = format!(
-        "/Items?parentId={}&startIndex={start}&limit={limit}&sortBy=IsFolder,SortName&sortOrder=Descending,Ascending&fields=Path&enableImages=false&enableUserData=false",
+        "/Items?parentId={}&startIndex={start}&limit={limit}&sortBy=IsFolder,SortName&sortOrder=Descending,Ascending&fields={LIST_FIELDS}&enableImageTypes=Primary&imageTypeLimit=1&enableUserData=false",
         encode_component(folder_id)
     );
     if let Some(user_id) = user_id {
@@ -314,9 +399,8 @@ pub fn parse_libraries(value: &Value) -> RemotePage {
                 title: item["Name"].as_str().unwrap_or_default().to_string(),
                 author: String::new(),
                 kind: EntryKind::Folder,
-                file_name: String::new(),
-                format: String::new(),
-                size: None,
+                cover: primary_image_tag(item),
+                ..RemoteEntry::default()
             })
         })
         .collect();
@@ -344,6 +428,66 @@ pub fn parse_items(value: &Value, start: usize) -> RemotePage {
     }
 }
 
+/// The names of the item's `People` of the given kinds, in order.
+fn people(item: &Value, kinds: &[&str]) -> Vec<String> {
+    item["People"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|person| {
+            person["Type"]
+                .as_str()
+                .is_some_and(|kind| kinds.iter().any(|wanted| kind.eq_ignore_ascii_case(wanted)))
+        })
+        .filter_map(|person| person["Name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Authors: `People` for books, the artists for audio files.
+fn authors(item: &Value) -> Vec<String> {
+    let mut names = people(item, &["Author", "Writer"]);
+    if names.is_empty() {
+        if let Some(artist) = item["AlbumArtist"].as_str().filter(|name| !name.is_empty()) {
+            names.push(artist.to_string());
+        } else {
+            names.extend(
+                item["Artists"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    names
+}
+
+/// The tag of the item's own cover, or empty.
+fn primary_image_tag(item: &Value) -> String {
+    item["ImageTags"]["Primary"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// "A, B" for one or two names, "A et al." past that: the list has one
+/// line for them.
+fn names_line(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one}, {two}"),
+        [one, ..] => format!("{one} et al."),
+    }
+}
+
 fn parse_item(item: &Value) -> Option<RemoteEntry> {
     let id = item["Id"].as_str()?.to_string();
     let title = item["Name"].as_str().unwrap_or_default().to_string();
@@ -357,12 +501,16 @@ fn parse_item(item: &Value) -> Option<RemoteEntry> {
             _ => return None,
         }
     };
-    let author = item["AlbumArtist"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-        .or_else(|| item["Artists"].get(0).and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_string();
+    let author = names_line(&authors(item));
+    let narrator = names_line(&people(item, &["Narrator"]));
+    let size = item["MediaSources"]
+        .get(0)
+        .and_then(|source| source["Size"].as_u64())
+        .filter(|size| *size > 0);
+    let year = item["ProductionYear"]
+        .as_u64()
+        .and_then(|year| u32::try_from(year).ok())
+        .filter(|year| *year > 0);
     let (file_name, format) = if kind == EntryKind::Folder {
         (String::new(), String::new())
     } else {
@@ -387,7 +535,32 @@ fn parse_item(item: &Value) -> Option<RemoteEntry> {
         kind,
         file_name,
         format,
-        size: None,
+        size,
+        cover: primary_image_tag(item),
+        year,
+        narrator,
+    })
+}
+
+/// One item of `/Items?ids=` with its description and genres.
+fn parse_details(item: &Value) -> Option<RemoteDetails> {
+    let entry = parse_item(item)?;
+    let ticks = item["RunTimeTicks"].as_u64().filter(|ticks| *ticks > 0);
+    Some(RemoteDetails {
+        overview: plain_text(item["Overview"].as_str().unwrap_or_default()),
+        genres: item["Genres"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        authors: authors(item),
+        narrators: people(item, &["Narrator"]),
+        // A tick is 100 ns.
+        runtime_seconds: ticks.map(|ticks| ticks / 10_000_000),
+        entry,
     })
 }
 
@@ -417,7 +590,7 @@ mod tests {
 
     const ITEMS: &str = r#"{"Items":[
         {"Name":"Calvino","Id":"f1","Type":"Folder","IsFolder":true},
-        {"Name":"Il barone rampante","Id":"e1","Type":"Book","IsFolder":false,"Path":"/media/libri/Il barone rampante.epub"},
+        {"Name":"Il barone rampante","Id":"e1","Type":"Book","IsFolder":false,"Path":"/media/libri/Il barone rampante.epub","ProductionYear":1957,"ImageTags":{"Primary":"tag1"},"People":[{"Name":"Italo Calvino","Type":"Author"},{"Name":"Ann Translator","Type":"Translator"}],"MediaSources":[{"Size":483211}]},
         {"Name":"Manuale","Id":"p1","Type":"Book","IsFolder":false,"Path":"D:\\Libri\\Manuale.PDF"},
         {"Name":"Capitolo 1","Id":"t1","Type":"AudioBook","IsFolder":false,"Path":"/media/audio/Dune/01 - Capitolo 1.mp3","AlbumArtist":"Frank Herbert"},
         {"Name":"Dune","Id":"t2","Type":"AudioBook","IsFolder":false,"Path":"/media/audio/Dune.m4b","Artists":["F. Herbert"]},
@@ -463,6 +636,72 @@ mod tests {
             46,
         );
         assert_eq!(last.next_start, None);
+    }
+
+    #[test]
+    fn list_rows_carry_cover_year_size_and_people() {
+        let page = parse_items(&serde_json::from_str(ITEMS).unwrap(), 0);
+        let book = &page.entries[1];
+        assert_eq!(book.author, "Italo Calvino");
+        assert_eq!(book.cover, "tag1");
+        assert_eq!(book.year, Some(1957));
+        assert_eq!(book.size, Some(483_211));
+        let folder = &page.entries[0];
+        assert!(folder.cover.is_empty());
+        assert_eq!(folder.size, None);
+    }
+
+    #[test]
+    fn details_read_description_genres_and_people() {
+        let item = serde_json::json!({
+            "Name":"Dune","Id":"d1","Type":"AudioBook","IsFolder":false,"Path":"/a/Dune.mp3",
+            "Overview":"<p>Il pianeta <b>Arrakis</b>.</p>","Genres":["Fantascienza"],
+            "RunTimeTicks": 36_000_000_000_u64,
+            "People":[{"Name":"Frank Herbert","Type":"Author"},{"Name":"Luca Voce","Type":"Narrator"}]
+        });
+        let details = parse_details(&item).unwrap();
+        assert_eq!(details.overview, "Il pianeta Arrakis.");
+        assert_eq!(details.genres, ["Fantascienza"]);
+        assert_eq!(details.authors, ["Frank Herbert"]);
+        assert_eq!(details.narrators, ["Luca Voce"]);
+        assert_eq!(details.runtime_seconds, Some(3600));
+        assert_eq!(details.entry.narrator, "Luca Voce");
+        assert_eq!(
+            names_line(&["a".into(), "b".into(), "c".into()]),
+            "a et al."
+        );
+    }
+
+    #[test]
+    fn search_details_and_cover_requests() {
+        let mut server = server();
+        server.api_key = "KEY".into();
+        let mut transport = FakeTransport::new(vec![
+            HttpResponse::json(200, ITEMS),
+            HttpResponse::json(
+                200,
+                r#"{"Items":[{"Name":"X","Id":"e 1","Type":"Book","IsFolder":false,"Path":"/x.epub"}]}"#,
+            ),
+            HttpResponse::json(200, r#"{"Items":[]}"#),
+        ]);
+        let mut session = JellyfinSession::new(&mut server, "id", "1");
+        session.search(&mut transport, "b1", "il bar", 0).unwrap();
+        let search = &transport.sent[0].url;
+        assert!(search.contains("parentId=b1&recursive=true&searchTerm=il%20bar&"));
+        assert!(search.contains("includeItemTypes=Book,AudioBook,Audio,Folder"));
+        let details = session.details(&mut transport, "e 1").unwrap();
+        assert_eq!(details.entry.title, "X");
+        assert!(transport.sent[1].url.contains("/Items?ids=e%201&fields="));
+        assert_eq!(
+            session.details(&mut transport, "zz"),
+            Err(RemoteError::NotFound)
+        );
+        let cover = session.cover_request("e1", "t/1", 208, 252);
+        assert_eq!(
+            cover.url,
+            "http://192.168.1.10:8096/jf/Items/e1/Images/Primary?fillWidth=208&fillHeight=252&quality=80&format=Jpg&tag=t%2F1"
+        );
+        assert!(cover.header("Authorization").is_some());
     }
 
     #[test]

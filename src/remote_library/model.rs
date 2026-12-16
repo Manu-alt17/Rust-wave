@@ -6,9 +6,10 @@ const BOOK_FORMATS: [&str; 2] = ["epub", "txt"];
 const AUDIO_FORMATS: [&str; 1] = ["mp3"];
 
 /// What an entry of a server's list is.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EntryKind {
     /// A library, a folder, a collection: opens to another list.
+    #[default]
     Folder,
     /// One book file.
     Book,
@@ -17,7 +18,7 @@ pub enum EntryKind {
 }
 
 /// One row of a server's list.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RemoteEntry {
     /// The server's id for it: what the reader sends back to open or
     /// download it.
@@ -33,6 +34,13 @@ pub struct RemoteEntry {
     pub format: String,
     /// Bytes, when the server says.
     pub size: Option<u64>,
+    /// The server's tag for the entry's cover picture, empty when it has
+    /// none. It changes when the picture does, so it also keys caches.
+    pub cover: String,
+    /// Year of publication, when known.
+    pub year: Option<u32>,
+    /// Narrator of an audiobook, or empty.
+    pub narrator: String,
 }
 
 impl RemoteEntry {
@@ -53,6 +61,19 @@ impl RemoteEntry {
     pub fn format_label(&self) -> String {
         self.format.to_ascii_uppercase()
     }
+}
+
+/// Everything the server tells about one entry, for its detail card.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RemoteDetails {
+    pub entry: RemoteEntry,
+    /// The description, as plain text.
+    pub overview: String,
+    pub genres: Vec<String>,
+    pub authors: Vec<String>,
+    pub narrators: Vec<String>,
+    /// Running time of an audio file.
+    pub runtime_seconds: Option<u64>,
 }
 
 /// One page of a list, as the server returned it.
@@ -84,6 +105,57 @@ pub fn file_name_of(path: &str) -> &str {
         .unwrap_or("")
 }
 
+/// A description as plain text: servers pass on the HTML of the book's
+/// own blurb. Tags go, paragraphs and line breaks become new lines, the
+/// common entities are decoded and runs of blanks shrink to one.
+#[must_use]
+pub fn plain_text(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = rest[open + 1..open + close]
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if matches!(name, "br" | "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4") {
+            text.push('\n');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    text.push_str(rest);
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&rsquo;", "\u{2019}")
+        .replace("&lsquo;", "\u{2018}")
+        .replace("&ldquo;", "\u{201c}")
+        .replace("&rdquo;", "\u{201d}")
+        .replace("&hellip;", "\u{2026}")
+        .replace("&mdash;", "\u{2014}")
+        .replace("&ndash;", "\u{2013}")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
 /// Human-readable size for the list: `850 KB`, `12.4 MB`.
 #[must_use]
 pub fn size_label(bytes: u64) -> String {
@@ -113,7 +185,7 @@ mod tests {
             kind,
             file_name: String::new(),
             format: format.into(),
-            size: None,
+            ..RemoteEntry::default()
         }
     }
 
@@ -137,6 +209,19 @@ mod tests {
         assert_eq!(extension_of("senza estensione"), "");
         assert_eq!(file_name_of(r"D:\Libri\Dune.epub"), "Dune.epub");
         assert_eq!(file_name_of("/books/Dune/"), "Dune");
+    }
+
+    #[test]
+    fn descriptions_lose_their_html() {
+        assert_eq!(
+            plain_text(
+                "<p>Un  <i>romanzo</i> &amp; altro.</p><p>Secondo&nbsp;paragrafo&hellip;</p>"
+            ),
+            "Un romanzo & altro.\nSecondo paragrafo\u{2026}"
+        );
+        assert_eq!(plain_text("Riga uno<br/>Riga due"), "Riga uno\nRiga due");
+        assert_eq!(plain_text("testo semplice"), "testo semplice");
+        assert_eq!(plain_text("tronco <b"), "tronco");
     }
 
     #[test]

@@ -98,8 +98,10 @@ mod firmware {
         remote_library::{
             config::{ServerConfig, ServersConfig, SERVERS_CONFIG_PATH},
             destination::is_on_card,
-            espidf::{card_free_bytes, device_id, EspTransport},
-            runner::RemoteRunner,
+            espidf::{device_id, EspTransport},
+            service::{
+                BrowseAnswer, BrowseOp, BrowseResult, DownloadPhase, DownloadTarget, RemoteService,
+            },
         },
         runtime_memory::{debug_runtime_memory, log_runtime_memory},
         sd_layout, sd_log,
@@ -367,6 +369,12 @@ mod firmware {
             let repaired = sd_layout::repair_misplaced_system_files(SD_MOUNT_POINT);
             if repaired > 0 {
                 info!("rustmix-wave=sd-layout-repair moved-into-system={repaired}");
+            }
+            let removed = waveshare_epd397_rust_app::remote_library::remove_interrupted_downloads(
+                std::path::Path::new(SD_MOUNT_POINT),
+            );
+            if removed > 0 {
+                info!("rustmix-wave=remote-library status=interrupted-downloads-removed count={removed}");
             }
         }
         let reset_reason_span = boot_profile::span("reset-reason-record");
@@ -1389,13 +1397,25 @@ mod firmware {
         const PANEL_ANALOG_IDLE_OFF_MS: u32 = 1_500;
         const INPUT_TIMING_LINES_PER_TICK: usize = 6;
         let mut light_sleep_guard = LightSleepGuard::new();
-        // Upload > From a server: the saved servers and their login sessions.
-        let mut remote_runner = RemoteRunner::new(
-            SERVERS_CONFIG_PATH,
-            SD_MOUNT_POINT,
+        // Upload > From a server and the Wi-Fi page's "From a server" tab:
+        // the workers that talk to home servers.
+        let remote_service = RemoteService::start(
+            std::path::Path::new(SERVERS_CONFIG_PATH),
+            std::path::Path::new(SD_MOUNT_POINT),
             &device_id(),
             FIRMWARE_VERSION,
         );
+        waveshare_epd397_rust_app::remote_library::service::install(remote_service.clone());
+        // The screen's request waiting on the browse worker, if any.
+        let mut remote_pending: Option<(RemotePending, std::sync::mpsc::Receiver<BrowseResult>)> =
+            None;
+        // Last download whose end the loop has acted on.
+        let mut remote_seen_generation = 0_u32;
+        let mut remote_last_progress_draw: Option<(Instant, usize)> = None;
+        let mut remote_last_cover_draw = Instant::now();
+        let mut remote_power = RemotePowerGuard::new();
+        // Whether Upload has read SERVERS.TXT since it was opened.
+        let mut upload_servers_checked = false;
         // Diagnostic PM-profiling build only (see `power_profile`).
         let mut power_profile_tracker = PowerProfileTracker::default();
         let mut last_power_profile_log = Instant::now();
@@ -1793,6 +1813,9 @@ mod firmware {
                 && !sleep_network.is_suspended()
                 && !network_runtime.is_provisioning()
                 && !state.wifi_transfer.is_active()
+                // A download started from the page goes on while a book is
+                // read: Wi-Fi stays up until it ends.
+                && !remote_service.download_running()
             {
                 if suspend_network(
                     &mut network_runtime,
@@ -1932,6 +1955,11 @@ mod firmware {
                             );
                             last_activity = Instant::now();
                             last_status_refresh = Instant::now();
+                        } else if remote_service.download_running() {
+                            // Standby is a reboot: it would cut the download
+                            // short. A long press still turns the device off.
+                            info!("rustmix-wave=power-key outcome=sleep-ignored reason=download-running");
+                            last_activity = Instant::now();
                         } else {
                             enter_deep_sleep_mode(
                                 &mut panel,
@@ -1990,6 +2018,7 @@ mod firmware {
             if let Some(idle_seconds) = auto_sleep_idle_seconds.filter(|idle_seconds| {
                 !sleep_mode.is_sleeping()
                     && !state.audiobooks.now_playing.is_active()
+                    && !remote_service.download_running()
                     && last_activity.elapsed() >= Duration::from_secs(*idle_seconds)
             }) {
                 info!(
@@ -2094,118 +2123,125 @@ mod firmware {
             // reader is left: a request made meanwhile waits, behind the
             // Loading screen, for the connection to settle either way.
             let remote_waits_for_wifi = state.network.wifi_state == WifiConnectionState::Connecting;
-            if let Some(request) = (!remote_waits_for_wifi)
-                .then(|| state.remote.take_request())
-                .flatten()
-            {
-                use waveshare_epd397_rust_app::app::remote::{DownloadedInto, RemoteRequest};
-                use waveshare_epd397_rust_app::remote_library::RemoteError;
-                let online = state.network.wifi_state == WifiConnectionState::Connected;
-                let transport_for = |runner: &RemoteRunner, server: usize| {
-                    EspTransport::new(
-                        runner
-                            .server(server)
-                            .and_then(ServerConfig::pinned_certificate),
-                    )
-                };
-                match request {
-                    RemoteRequest::LoadServers => {
-                        remote_runner.load_servers(&mut state.remote, online);
-                    }
-                    _ if !online => state.remote.show_error(RemoteError::Offline),
-                    RemoteRequest::OpenServer { server } => {
-                        let mut transport = transport_for(&remote_runner, server);
-                        remote_runner.open_server(&mut state.remote, server, &mut transport);
-                    }
-                    RemoteRequest::OpenFolder { id, title } => {
-                        if let Some(server) = state.remote.server {
-                            let mut transport = transport_for(&remote_runner, server);
-                            remote_runner.open_folder(&mut state.remote, id, title, &mut transport);
-                        }
-                    }
-                    RemoteRequest::LoadMore => {
-                        if let Some(server) = state.remote.server {
-                            let mut transport = transport_for(&remote_runner, server);
-                            remote_runner.load_more(&mut state.remote, &mut transport);
-                        }
-                    }
-                    RemoteRequest::Download(choice) => {
-                        if let Some(server) = state.remote.server {
-                            let title = choice.title().to_string();
-                            info!("rustmix-wave=remote-library status=download-start");
-                            // A download can take minutes: no light sleep
-                            // under the Wi-Fi traffic, and the loop's own
-                            // check sets the guard back afterwards.
-                            light_sleep_guard.set(true);
-                            state.reader.release_parked_sessions_for_install();
-                            while input_queue.pop().is_some() {}
-                            let mut transport = transport_for(&remote_runner, server);
-                            let mut last_redraw: Option<(Instant, usize)> = None;
-                            let result = {
-                                let mut on_progress = |progress: waveshare_epd397_rust_app::remote_library::DownloadProgress| {
-                                    let cancelled = std::iter::from_fn(|| input_queue.pop())
-                                        .any(|event| event == InputEvent::Back);
-                                    if cancelled {
-                                        return false;
-                                    }
-                                    // A partial refresh takes half a second:
-                                    // redraw every few seconds, and at once
-                                    // when a new file starts.
-                                    let due = last_redraw.is_none_or(|(at, file)| {
-                                        file != progress.file
-                                            || at.elapsed() >= Duration::from_secs(3)
-                                    });
-                                    if due && state.panel_awake {
-                                        last_redraw = Some((Instant::now(), progress.file));
-                                        state.remote.show_progress(&title, progress);
-                                        if let Err(error) = refresh_screen(
-                                            &mut panel,
-                                            &mut frame,
-                                            &mut state,
-                                            &mut panel_refresh,
-                                            RefreshRequest::Normal,
-                                        ) {
-                                            warn!("rustmix-wave=remote-library status=progress-redraw-failed error={error:#}");
-                                        }
-                                    }
-                                    true
-                                };
-                                remote_runner.download(
-                                    server,
-                                    &choice,
-                                    &mut transport,
-                                    &card_free_bytes,
-                                    &mut on_progress,
-                                )
-                            };
-                            last_activity = Instant::now();
-                            match result {
-                                Ok(done) => {
-                                    info!(
-                                        "rustmix-wave=remote-library status=downloaded files={}",
-                                        done.paths.len()
-                                    );
-                                    state.reader.refresh_library();
-                                    if done.into == DownloadedInto::Audiobooks {
-                                        refresh_audiobook_library(&mut state);
-                                    }
-                                    storage_browser.refresh();
-                                    state.update_storage_snapshot(storage_browser.snapshot());
-                                    let card = remote_runner.card_root().to_path_buf();
-                                    state
-                                        .remote
-                                        .refresh_on_card(|entry| is_on_card(&card, entry));
-                                    state.remote.show_done(&title, done.into, done.paths.len());
-                                }
-                                Err(error) => {
-                                    warn!("rustmix-wave=remote-library status=download-failed error={error}");
-                                    state.remote.show_error(error);
-                                }
-                            }
-                        }
+            let remote_online = state.network.wifi_state == WifiConnectionState::Connected;
+            let remote_on_screen = state.active_route() == ScreenRoute::RemoteLibrary;
+            let mut remote_redraw = false;
+            if state.remote.take_cancel() {
+                remote_service.cancel_download();
+            }
+            if remote_pending.is_none() && !remote_waits_for_wifi {
+                if let Some(request) = state.remote.take_request() {
+                    remote_redraw = true;
+                    remote_pending =
+                        start_remote_request(&remote_service, &mut state, request, remote_online);
+                } else if let Some(entry) = (remote_on_screen && remote_online)
+                    .then(|| state.remote.next_missing_cover())
+                    .flatten()
+                {
+                    if let Some(server) = remote_server_name(&state) {
+                        let receiver = remote_service.browse(BrowseOp::Thumbnail {
+                            server,
+                            id: entry.id.clone(),
+                            tag: entry.cover.clone(),
+                        });
+                        remote_pending = Some((RemotePending::Cover(entry), receiver));
                     }
                 }
-                if state.panel_awake && state.active_route() == ScreenRoute::RemoteLibrary {
+            }
+            if let Some((pending, receiver)) = remote_pending.take() {
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        let cover = matches!(pending, RemotePending::Cover(_));
+                        finish_remote_request(&mut state, pending, result);
+                        // Covers come one at a time: redraw when the page
+                        // has them all, or every couple of seconds.
+                        if !cover
+                            || state.remote.next_missing_cover().is_none()
+                            || remote_last_cover_draw.elapsed() >= Duration::from_secs(2)
+                        {
+                            remote_redraw = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        remote_pending = Some((pending, receiver));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        state.remote.show_error(
+                            waveshare_epd397_rust_app::remote_library::RemoteError::Network(
+                                "remote service stopped".into(),
+                            ),
+                        );
+                        remote_redraw = true;
+                    }
+                }
+            }
+            // The download, whoever started it: this screen or the Wi-Fi
+            // page.
+            let download = remote_service.status();
+            let downloading_view = matches!(
+                state.remote.view,
+                waveshare_epd397_rust_app::app::remote::RemoteView::Downloading { .. }
+            );
+            if download.running() {
+                last_activity = Instant::now();
+                // A partial refresh takes half a second: redraw every few
+                // seconds, and at once when a new file starts.
+                let due = remote_last_progress_draw.is_none_or(|(at, file)| {
+                    file != download.progress.file || at.elapsed() >= Duration::from_secs(3)
+                });
+                if due {
+                    remote_last_progress_draw = Some((Instant::now(), download.progress.file));
+                    if downloading_view {
+                        state.remote.show_progress(
+                            &download.title,
+                            download.progress,
+                            download.kbps,
+                        );
+                        remote_redraw = true;
+                    }
+                    state.remote.background_download = Some(download_line(&state, &download));
+                    if state.active_route() == ScreenRoute::WifiTransfer && state.panel_awake {
+                        refresh_screen(
+                            &mut panel,
+                            &mut frame,
+                            &mut state,
+                            &mut panel_refresh,
+                            RefreshRequest::Normal,
+                        )?;
+                    }
+                }
+            } else if download.generation != remote_seen_generation {
+                remote_seen_generation = download.generation;
+                remote_last_progress_draw = None;
+                last_activity = Instant::now();
+                match download.phase.clone() {
+                    DownloadPhase::Done { into, files } => {
+                        state.reader.refresh_library();
+                        if into
+                            == waveshare_epd397_rust_app::app::remote::DownloadedInto::Audiobooks
+                        {
+                            refresh_audiobook_library(&mut state);
+                        }
+                        storage_browser.refresh();
+                        state.update_storage_snapshot(storage_browser.snapshot());
+                        let card = std::path::Path::new(SD_MOUNT_POINT);
+                        state
+                            .remote
+                            .refresh_on_card(|entry| is_on_card(card, entry));
+                        if downloading_view {
+                            state.remote.show_done(&download.title, into, files);
+                        }
+                    }
+                    DownloadPhase::Failed(error) => {
+                        if downloading_view {
+                            state.remote.show_download_failed(error);
+                        }
+                    }
+                    DownloadPhase::Idle | DownloadPhase::Running => {}
+                }
+                state.remote.background_download = None;
+                remote_redraw = true;
+                if state.active_route() == ScreenRoute::WifiTransfer && state.panel_awake {
                     refresh_screen(
                         &mut panel,
                         &mut frame,
@@ -2214,6 +2250,57 @@ mod firmware {
                         RefreshRequest::Normal,
                     )?;
                 }
+            }
+            // Full speed while the server is in use: Wi-Fi out of modem
+            // sleep (which held downloads to ~50 KB/s), CPU at its top
+            // clock for TLS.
+            remote_power.set(
+                download.running() || remote_on_screen,
+                download.running(),
+                wifi_transfer_server.is_some(),
+                remote_online,
+            );
+            if remote_redraw
+                && state.panel_awake
+                && state.active_route() == ScreenRoute::RemoteLibrary
+            {
+                remote_last_cover_draw = Instant::now();
+                refresh_screen(
+                    &mut panel,
+                    &mut frame,
+                    &mut state,
+                    &mut panel_refresh,
+                    RefreshRequest::Normal,
+                )?;
+            }
+            // Upload shows its Server tile only with a server saved: read
+            // the file each time Upload opens (the Wi-Fi page may have
+            // changed it meanwhile).
+            if state.active_route() == ScreenRoute::Upload {
+                if !upload_servers_checked {
+                    upload_servers_checked = true;
+                    let configured =
+                        ServersConfig::load_from_path(SERVERS_CONFIG_PATH).is_ok_and(|config| {
+                            config
+                                .servers
+                                .iter()
+                                .any(|server| server.kind.is_supported())
+                        });
+                    if configured != state.servers_configured {
+                        state.set_servers_configured(configured);
+                        if state.panel_awake {
+                            refresh_screen(
+                                &mut panel,
+                                &mut frame,
+                                &mut state,
+                                &mut panel_refresh,
+                                RefreshRequest::Normal,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                upload_servers_checked = false;
             }
             if let Some(request) = state.take_ota_request() {
                 match request {
@@ -3135,7 +3222,9 @@ mod firmware {
                 != waveshare_epd397_rust_app::wifi_transfer::WifiTransferState::Off
                 || state.reader.loading.is_some()
                 || state.active_route() == ScreenRoute::ReaderLoading
-                || portal_via_hotspot;
+                || portal_via_hotspot
+                || remote_pending.is_some()
+                || remote_service.download_running();
             // Whatever needs the fast tick also must not be interrupted by
             // automatic light sleep: audio/I2S streaming and above all the
             // transfer portal, whose SoftAP hotspot ESP-IDF
@@ -4351,6 +4440,232 @@ mod firmware {
 
     /// Rescan `Audiobooks`, creating it the first time so whoever puts
     /// the card in a PC finds where audiobooks go.
+    /// A request of the "From a server" screen waiting on the browse worker.
+    enum RemotePending {
+        Servers { online: bool },
+        OpenServer { server: usize },
+        OpenFolder { id: String, title: String },
+        LoadMore,
+        Details { id: String },
+        Cover(waveshare_epd397_rust_app::remote_library::model::RemoteEntry),
+    }
+
+    /// The name of the server the screen is browsing.
+    fn remote_server_name(state: &AppState) -> Option<String> {
+        let index = state.remote.server?;
+        state.remote.servers.get(index).map(|row| row.name.clone())
+    }
+
+    /// Hand a request of the screen to the remote service. Returns what to
+    /// wait for, if anything.
+    fn start_remote_request(
+        service: &RemoteService,
+        state: &mut AppState,
+        request: waveshare_epd397_rust_app::app::remote::RemoteRequest,
+        online: bool,
+    ) -> Option<(RemotePending, std::sync::mpsc::Receiver<BrowseResult>)> {
+        use waveshare_epd397_rust_app::{app::remote::RemoteRequest, remote_library::RemoteError};
+        match request {
+            RemoteRequest::LoadServers => Some((
+                RemotePending::Servers { online },
+                service.browse(BrowseOp::Servers),
+            )),
+            _ if !online => {
+                state.remote.show_error(RemoteError::Offline);
+                None
+            }
+            RemoteRequest::OpenServer { server } => {
+                let name = state.remote.servers.get(server)?.name.clone();
+                Some((
+                    RemotePending::OpenServer { server },
+                    service.browse(BrowseOp::Libraries { server: name }),
+                ))
+            }
+            RemoteRequest::OpenFolder { id, title } => {
+                let server = remote_server_name(state)?;
+                let receiver = service.browse(BrowseOp::Folder {
+                    server,
+                    id: id.clone(),
+                    start: 0,
+                });
+                Some((RemotePending::OpenFolder { id, title }, receiver))
+            }
+            RemoteRequest::LoadMore => {
+                let server = remote_server_name(state)?;
+                let level = state.remote.current_level()?;
+                let (id, start) = (level.id.clone()?, level.next_start?);
+                Some((
+                    RemotePending::LoadMore,
+                    service.browse(BrowseOp::Folder { server, id, start }),
+                ))
+            }
+            RemoteRequest::Details { id } => {
+                let server = remote_server_name(state)?;
+                let receiver = service.browse(BrowseOp::Details {
+                    server,
+                    id: id.clone(),
+                });
+                Some((RemotePending::Details { id }, receiver))
+            }
+            RemoteRequest::Download(choice) => {
+                let server = remote_server_name(state)?;
+                let title = choice.title().to_string();
+                // The books kept open in the background hold PSRAM the
+                // download's buffers are better off with.
+                state.reader.release_parked_sessions_for_install();
+                if service.start_download(&server, DownloadTarget::Choice(choice), &title) {
+                    state.remote.show_progress(
+                        &title,
+                        waveshare_epd397_rust_app::remote_library::DownloadProgress::default(),
+                        0,
+                    );
+                } else {
+                    state.remote.show_error(RemoteError::Busy);
+                }
+                None
+            }
+        }
+    }
+
+    /// The browse worker answered.
+    fn finish_remote_request(state: &mut AppState, pending: RemotePending, result: BrowseResult) {
+        use waveshare_epd397_rust_app::remote_library::{model::RemoteDetails, RemoteError};
+        let unexpected = || RemoteError::Parse("unexpected answer from the remote service".into());
+        match (pending, result) {
+            (RemotePending::Servers { online }, Ok(BrowseAnswer::Servers(rows))) => {
+                state.remote.show_servers(rows, online);
+            }
+            (RemotePending::OpenServer { server }, Ok(BrowseAnswer::Rows((page, rows)))) => {
+                state.remote.show_libraries(server, page, rows);
+            }
+            (RemotePending::OpenFolder { id, title }, Ok(BrowseAnswer::Rows((page, rows)))) => {
+                state.remote.show_folder(id, title, page, rows);
+            }
+            (RemotePending::LoadMore, Ok(BrowseAnswer::Rows((page, rows)))) => {
+                state.remote.show_more(page, rows);
+            }
+            (RemotePending::Details { .. }, Ok(BrowseAnswer::Details(details, _))) => {
+                state.remote.show_details(*details);
+            }
+            // Without details the confirmation keeps what the list said.
+            (RemotePending::Details { id }, _) => {
+                let mut empty = RemoteDetails::default();
+                empty.entry.id = id;
+                state.remote.show_details(empty);
+            }
+            (RemotePending::Cover(entry), Ok(BrowseAnswer::Thumbnail(thumbnail))) => {
+                state.remote.store_cover(&entry, Some(thumbnail));
+            }
+            (RemotePending::Cover(entry), _) => state.remote.store_cover(&entry, None),
+            (_, Err(error)) => state.remote.show_error(error),
+            (_, Ok(_)) => state.remote.show_error(unexpected()),
+        }
+    }
+
+    /// The line the Wi-Fi screen shows about a download started from the
+    /// page.
+    fn download_line(
+        state: &AppState,
+        download: &waveshare_epd397_rust_app::remote_library::service::DownloadStatus,
+    ) -> String {
+        use waveshare_epd397_rust_app::regional::Locale;
+        let percent = download
+            .progress
+            .percent()
+            .map(|percent| format!(" {percent}%"))
+            .unwrap_or_default();
+        match state.regional.locale {
+            Locale::English => format!(
+                "Downloading \u{201C}{}\u{201D}{percent} \u{00B7} {} KB/s",
+                download.title, download.kbps
+            ),
+            Locale::Italian => format!(
+                "Download \u{00AB}{}\u{00BB}{percent} \u{00B7} {} KB/s",
+                download.title, download.kbps
+            ),
+        }
+    }
+
+    /// Wi-Fi and CPU at full speed while a home server is in use. Modem
+    /// sleep (`WIFI_PS_MAX_MODEM`, the background default set in
+    /// network.rs) answers the server's packets only when the radio wakes:
+    /// with lwIP's receive window that held downloads to about 50 KB/s. The
+    /// Wi-Fi page's server already turns modem sleep off for its own life,
+    /// so with the page open this leaves the setting to it.
+    struct RemotePowerGuard {
+        cpu: sys::esp_pm_lock_handle_t,
+        cpu_held: bool,
+        /// Modem sleep turned off by this guard, on this connection.
+        fast_wifi: bool,
+    }
+
+    impl RemotePowerGuard {
+        fn new() -> Self {
+            let mut cpu: sys::esp_pm_lock_handle_t = core::ptr::null_mut();
+            let status = unsafe {
+                sys::esp_pm_lock_create(
+                    sys::esp_pm_lock_type_t_ESP_PM_CPU_FREQ_MAX,
+                    0,
+                    c"rustmix-remote".as_ptr(),
+                    &mut cpu,
+                )
+            };
+            if status != sys::ESP_OK {
+                warn!("rustmix-wave=remote-power status=create-failed error-code={status}");
+                cpu = core::ptr::null_mut();
+            }
+            Self {
+                cpu,
+                cpu_held: false,
+                fast_wifi: false,
+            }
+        }
+
+        /// `fast_wifi`: the server is in use. `max_cpu`: a download runs.
+        /// `portal_open`: the Wi-Fi page's server owns the setting.
+        /// `connected`: a reconnection puts modem sleep back, so it is set
+        /// again.
+        fn set(&mut self, fast_wifi: bool, max_cpu: bool, portal_open: bool, connected: bool) {
+            if !self.cpu.is_null() && max_cpu != self.cpu_held {
+                let status = unsafe {
+                    if max_cpu {
+                        sys::esp_pm_lock_acquire(self.cpu)
+                    } else {
+                        sys::esp_pm_lock_release(self.cpu)
+                    }
+                };
+                if status == sys::ESP_OK {
+                    self.cpu_held = max_cpu;
+                }
+            }
+            if !connected {
+                // The next association applies the background default.
+                self.fast_wifi = false;
+                return;
+            }
+            let want = fast_wifi && !portal_open;
+            if want == self.fast_wifi {
+                return;
+            }
+            if portal_open && !want {
+                // The page keeps modem sleep off and restores it itself.
+                self.fast_wifi = false;
+                return;
+            }
+            let mode = if want {
+                sys::wifi_ps_type_t_WIFI_PS_NONE
+            } else {
+                sys::wifi_ps_type_t_WIFI_PS_MAX_MODEM
+            };
+            let status = unsafe { sys::esp_wifi_set_ps(mode) };
+            if status == sys::ESP_OK {
+                self.fast_wifi = want;
+            } else {
+                warn!("rustmix-wave=remote-power status=wifi-ps-failed fast={want} error-code={status}");
+            }
+        }
+    }
+
     fn refresh_audiobook_library(state: &mut AppState) {
         let root = std::path::Path::new(AUDIOBOOK_ROOT);
         if let Err(error) = std::fs::create_dir_all(root) {

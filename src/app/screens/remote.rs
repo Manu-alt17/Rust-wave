@@ -3,10 +3,22 @@
 
 use core::convert::Infallible;
 
+use embedded_graphics::{
+    image::{Image, ImageRaw},
+    pixelcolor::BinaryColor,
+    prelude::*,
+    primitives::{PrimitiveStyle, Rectangle},
+};
+
 use crate::{
     app::{
         i18n::t,
         remote::{DownloadChoice, DownloadedInto, RemoteLevel, RemoteView, REMOTE_ROWS_PER_PAGE},
+        screens::reader::{
+            cover_grid_header_height, cover_grid_row_height, draw_cover_cell,
+            draw_library_section_header, CellCaption, LIBRARY_CELL_WIDTH, LIBRARY_GRID_GAP_X,
+            LIBRARY_GRID_GAP_Y, LIBRARY_GRID_LEFT, LIBRARY_GRID_TOP,
+        },
         state::AppState,
         widgets::{
             footer::{
@@ -14,14 +26,12 @@ use crate::{
             },
             header::draw_header,
             layout::{CONTENT_LEFT, CONTENT_WIDTH, FIRST_BASELINE},
-            list::{
-                draw_field, draw_list_row, draw_section_title, draw_tall_row, page_window,
-                ROW_STEP, TALL_ROW_STEP,
-            },
+            list::{draw_field, draw_list_row, draw_section_title, page_window, ROW_STEP},
             progress::draw_progress_bar,
-            text::draw_paragraph,
+            text::{draw_paragraph, truncate_to_width},
         },
     },
+    cover_cache::{THUMB_HEIGHT, THUMB_WIDTH},
     orientation::OrientedFrameBuffer,
     regional::Locale,
     remote_library::{
@@ -108,7 +118,11 @@ pub fn render_remote_library(
             None => message(display, state, "", "", back_only(locale)),
         },
         RemoteView::Confirm(choice) => render_confirm(display, state, choice),
-        RemoteView::Downloading { title, progress } => {
+        RemoteView::Downloading {
+            title,
+            progress,
+            kbps,
+        } => {
             let mut baseline = draw_section_title(display, state.display, FIRST_BASELINE, title)?;
             let body = state.display.body_style();
             if progress.files > 1 {
@@ -145,6 +159,11 @@ pub fn render_remote_library(
                     }
                 },
                 None => size_label(progress.received),
+            };
+            let amount = if *kbps > 0 {
+                format!("{amount} \u{00B7} {}", speed_label(*kbps))
+            } else {
+                amount
             };
             draw_paragraph(
                 display,
@@ -246,26 +265,33 @@ fn message(
     draw_footer(display, state, &footer)
 }
 
-/// The detail line of a row: author, format, size, and whether it is
-/// already on the card or cannot be opened.
-fn row_detail(locale: Locale, entry: &RemoteEntry, on_card: bool) -> String {
+/// `850 KB/s`, `1.2 MB/s`.
+fn speed_label(kbps: u32) -> String {
+    if kbps >= 1024 {
+        format!("{:.1} MB/s", f64::from(kbps) / 1024.0)
+    } else {
+        format!("{kbps} KB/s")
+    }
+}
+
+/// The line under a cell's cover: format and size, "on the card", or why
+/// it cannot be downloaded.
+fn cell_caption(locale: Locale, entry: &RemoteEntry, on_card: bool) -> String {
     if entry.kind == EntryKind::Folder {
-        return t(locale, "Folder", "Cartella").to_string();
-    }
-    let mut parts = Vec::new();
-    if !entry.author.is_empty() {
-        parts.push(entry.author.clone());
-    }
-    if !entry.format.is_empty() {
-        parts.push(entry.format_label());
-    }
-    if let Some(size) = entry.size {
-        parts.push(size_label(size));
+        return t(locale, "FOLDER", "CARTELLA").to_string();
     }
     if !entry.is_supported() {
-        parts.push(t(locale, "not supported", "non supportato").to_string());
-    } else if on_card {
-        parts.push(t(locale, "on the card", "sulla scheda").to_string());
+        return match locale {
+            Locale::English => format!("{} \u{00B7} NOT SUPPORTED", entry.format_label()),
+            Locale::Italian => format!("{} \u{00B7} NON SUPPORTATO", entry.format_label()),
+        };
+    }
+    if on_card {
+        return t(locale, "ON THE CARD", "SULLA SCHEDA").to_string();
+    }
+    let mut parts = vec![entry.format_label()];
+    if let Some(size) = entry.size {
+        parts.push(size_label(size));
     }
     parts.join(" \u{00B7} ")
 }
@@ -277,10 +303,10 @@ fn render_level(
 ) -> Result<(), Infallible> {
     let locale = state.regional.locale;
     let preferences = state.display;
-    draw_section_title(display, preferences, FIRST_BASELINE, &level.title)?;
-    let rows_top = FIRST_BASELINE + ROWS_BELOW_TITLE;
     let count = level.row_count();
     if count == 0 {
+        draw_section_title(display, preferences, FIRST_BASELINE, &level.title)?;
+        let rows_top = FIRST_BASELINE + ROWS_BELOW_TITLE;
         let text = if level.id.is_none() {
             t(
                 locale,
@@ -306,43 +332,56 @@ fn render_level(
         )?;
         return draw_footer(display, state, &back_only(locale));
     }
+    // The folder's name as the section header, then two rows of two cover
+    // cells, the same cells as the Library.
+    let heading = truncate_to_width(
+        preferences.heading_style(),
+        &level.title.to_uppercase(),
+        LIBRARY_CELL_WIDTH * 2 + LIBRARY_GRID_GAP_X,
+    );
+    draw_library_section_header(display, state, LIBRARY_GRID_TOP, &heading)?;
+    let grid_top = LIBRARY_GRID_TOP + cover_grid_header_height(state);
+    let row_height = cover_grid_row_height(state);
     let (first, end, page, pages) = page_window(level.selected, count, REMOTE_ROWS_PER_PAGE);
     for (slot, index) in (first..end).enumerate() {
-        let top = rows_top + slot as i32 * TALL_ROW_STEP;
+        let top_left = Point::new(
+            LIBRARY_GRID_LEFT + (slot % 2) as i32 * (LIBRARY_CELL_WIDTH + LIBRARY_GRID_GAP_X),
+            grid_top + (slot / 2) as i32 * row_height,
+        );
         let selected = index == level.selected;
+        let cell_height = row_height - LIBRARY_GRID_GAP_Y;
         match level.row(index) {
-            Some(row) => draw_tall_row(
-                display,
-                preferences,
-                top,
-                &row.entry.title,
-                &row_detail(locale, &row.entry, row.on_card),
-                if row.entry.kind == EntryKind::Folder {
-                    "\u{203A}"
-                } else {
-                    ""
-                },
-                selected,
-            )?,
-            None => {
-                let detail = match locale {
-                    Locale::English => {
-                        format!("{} MP3 tracks, into Audiobooks", level.track_count())
-                    }
-                    Locale::Italian => format!("{} tracce MP3, in Audiobooks", level.track_count()),
-                };
-                draw_tall_row(
+            Some(row) => {
+                let caption = cell_caption(locale, &row.entry, row.on_card);
+                draw_cover_cell(
                     display,
-                    preferences,
-                    top,
+                    state,
+                    top_left,
+                    cell_height,
+                    selected,
+                    state.remote.cover(&row.entry),
+                    &row.entry.title,
+                    CellCaption::Label(&caption),
+                )?;
+            }
+            None => {
+                let caption = match locale {
+                    Locale::English => format!("{} MP3 TRACKS", level.track_count()),
+                    Locale::Italian => format!("{} TRACCE MP3", level.track_count()),
+                };
+                draw_cover_cell(
+                    display,
+                    state,
+                    top_left,
+                    cell_height,
+                    selected,
+                    None,
                     t(
                         locale,
                         "Download the whole audiobook",
                         "Scarica tutto l'audiolibro",
                     ),
-                    &detail,
-                    "",
-                    selected,
+                    CellCaption::Label(&caption),
                 )?;
             }
         }
@@ -350,7 +389,7 @@ fn render_level(
     let action = match level.row(level.selected) {
         Some(row) if row.entry.kind == EntryKind::Folder => t(locale, "OPEN", "APRI"),
         Some(row) if !row.entry.is_supported() => t(locale, "WHY", "PERCH\u{00C9}"),
-        _ => t(locale, "DOWNLOAD", "SCARICA"),
+        _ => t(locale, "DETAILS", "DETTAGLI"),
     };
     let more = level.next_start.is_some();
     draw_footer_paged(
@@ -368,6 +407,16 @@ fn render_level(
     )
 }
 
+/// Running time as `5 h 12 min` or `48 min`.
+fn duration_label(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes >= 60 {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    } else {
+        format!("{} min", minutes.max(1))
+    }
+}
+
 fn render_confirm(
     display: &mut OrientedFrameBuffer<'_>,
     state: &AppState,
@@ -375,46 +424,17 @@ fn render_confirm(
 ) -> Result<(), Infallible> {
     let locale = state.regional.locale;
     let preferences = state.display;
-    let mut baseline = draw_section_title(display, preferences, FIRST_BASELINE, choice.title())?;
+    let baseline = draw_section_title(display, preferences, FIRST_BASELINE, choice.title())?;
+    let action_hints = footer_hints(
+        locale,
+        &[
+            (FooterKey::Select, t(locale, "DOWNLOAD", "SCARICA")),
+            (FooterKey::Boot, back_action(locale)),
+        ],
+    );
     match choice {
         DownloadChoice::Entry(entry) => {
-            if !entry.author.is_empty() {
-                baseline = draw_field(
-                    display,
-                    preferences,
-                    baseline,
-                    t(locale, "Author", "Autore"),
-                    &entry.author,
-                )?;
-            }
-            baseline = draw_field(
-                display,
-                preferences,
-                baseline,
-                t(locale, "Format", "Formato"),
-                &entry.format_label(),
-            )?;
-            if let Some(size) = entry.size {
-                baseline = draw_field(
-                    display,
-                    preferences,
-                    baseline,
-                    t(locale, "Size", "Dimensione"),
-                    &size_label(size),
-                )?;
-            }
-            let into = if entry.kind == EntryKind::Audio {
-                "Audiobooks"
-            } else {
-                "Books"
-            };
-            baseline = draw_field(
-                display,
-                preferences,
-                baseline,
-                t(locale, "Goes into", "Va in"),
-                into,
-            )?;
+            render_entry_details(display, state, entry, baseline)?;
         }
         DownloadChoice::Folder { title, .. } => {
             let tracks = state
@@ -430,7 +450,7 @@ fn render_confirm(
             } else {
                 tracks.to_string()
             };
-            baseline = draw_field(
+            let mut baseline = draw_field(
                 display,
                 preferences,
                 baseline,
@@ -444,33 +464,136 @@ fn render_confirm(
                 t(locale, "Goes into", "Va in"),
                 &format!("Audiobooks/{title}"),
             )?;
+            draw_paragraph(
+                display,
+                t(
+                    locale,
+                    "A file with the same name already on the card is kept: the new one gets a number. The reader stays awake until the download ends; BOOT cancels it.",
+                    "Un file con lo stesso nome gi\u{00E0} sulla scheda resta com'\u{00E8}: il nuovo prende un numero. Il lettore resta acceso fino alla fine del download; BOOT lo annulla.",
+                ),
+                CONTENT_LEFT,
+                baseline + 10,
+                preferences.body_style(),
+                CONTENT_WIDTH,
+                6,
+                6,
+            )?;
         }
     }
-    draw_paragraph(
-        display,
+    draw_footer(display, state, &action_hints)
+}
+
+/// Gap between the cover and the facts beside it.
+const DETAIL_COLUMN_GAP: i32 = 16;
+/// Lines of description under the cover.
+const DETAIL_OVERVIEW_LINES: usize = 9;
+
+/// An entry being confirmed: its cover on the left, the facts beside it,
+/// and the start of the description below, once the details arrive.
+fn render_entry_details(
+    display: &mut OrientedFrameBuffer<'_>,
+    state: &AppState,
+    entry: &RemoteEntry,
+    baseline: i32,
+) -> Result<(), Infallible> {
+    let locale = state.regional.locale;
+    let body = state.display.body_style();
+    let details = state
+        .remote
+        .details
+        .as_ref()
+        .filter(|details| details.entry.id == entry.id);
+    let cover_top = baseline - i32::from(body.line_height()) + 4;
+    let cover_point = Point::new(CONTENT_LEFT, cover_top);
+    let cover_size = Size::new(u32::from(THUMB_WIDTH), u32::from(THUMB_HEIGHT));
+    match state.remote.cover(entry) {
+        Some(cover) => {
+            let raw = ImageRaw::<BinaryColor>::new(&cover.bits, u32::from(cover.width));
+            Image::new(&raw, cover_point).draw(display)?;
+        }
+        None => {
+            Rectangle::new(cover_point, cover_size)
+                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+                .draw(display)?;
+        }
+    }
+    let column_left = CONTENT_LEFT + i32::from(THUMB_WIDTH) + DETAIL_COLUMN_GAP;
+    let column_width = CONTENT_LEFT + CONTENT_WIDTH - column_left;
+    let mut facts: Vec<String> = Vec::new();
+    let authors = details
+        .map(|details| details.authors.join(", "))
+        .filter(|authors| !authors.is_empty())
+        .unwrap_or_else(|| entry.author.clone());
+    if !authors.is_empty() {
+        facts.push(authors);
+    }
+    let narrators = details
+        .map(|details| details.narrators.join(", "))
+        .filter(|narrators| !narrators.is_empty())
+        .unwrap_or_else(|| entry.narrator.clone());
+    if !narrators.is_empty() {
+        facts.push(match locale {
+            Locale::English => format!("Read by {narrators}"),
+            Locale::Italian => format!("Letto da {narrators}"),
+        });
+    }
+    if let Some(year) = entry.year {
+        facts.push(year.to_string());
+    }
+    if let Some(genres) = details
+        .map(|details| details.genres.join(", "))
+        .filter(|genres| !genres.is_empty())
+    {
+        facts.push(genres);
+    }
+    let mut format = entry.format_label();
+    if let Some(size) = entry.size {
+        format = format!("{format} \u{00B7} {}", size_label(size));
+    }
+    facts.push(format);
+    if let Some(seconds) = details.and_then(|details| details.runtime_seconds) {
+        facts.push(duration_label(seconds));
+    }
+    let into = if entry.kind == EntryKind::Audio {
+        "Audiobooks"
+    } else {
+        "Books"
+    };
+    facts.push(match locale {
+        Locale::English => format!("Goes into {into}"),
+        Locale::Italian => format!("Va in {into}"),
+    });
+    let mut line = baseline;
+    for fact in &facts {
+        line = draw_paragraph(display, fact, column_left, line, body, column_width, 2, 4)? + 6;
+    }
+    let below_cover = cover_top + i32::from(THUMB_HEIGHT) + i32::from(body.line_height()) + 12;
+    let overview = details.map_or("", |details| details.overview.as_str());
+    let text = if !overview.is_empty() {
+        overview.replace('\n', " ")
+    } else if details.is_none() {
         t(
             locale,
-            "A file with the same name already on the card is kept: the new one gets a number. The reader stays awake until the download ends; BOOT cancels it.",
-            "Un file con lo stesso nome gi\u{00E0} sulla scheda resta com'\u{00E8}: il nuovo prende un numero. Il lettore resta acceso fino alla fine del download; BOOT lo annulla.",
-        ),
-        CONTENT_LEFT,
-        baseline + 10,
-        preferences.body_style(),
-        CONTENT_WIDTH,
-        6,
-        6,
-    )?;
-    draw_footer(
-        display,
-        state,
-        &footer_hints(
-            locale,
-            &[
-                (FooterKey::Select, t(locale, "DOWNLOAD", "SCARICA")),
-                (FooterKey::Boot, back_action(locale)),
-            ],
-        ),
-    )
+            "Reading the description\u{2026}",
+            "Lettura della descrizione\u{2026}",
+        )
+        .to_string()
+    } else {
+        String::new()
+    };
+    if !text.is_empty() {
+        draw_paragraph(
+            display,
+            &text,
+            CONTENT_LEFT,
+            below_cover.max(line + 10),
+            body,
+            CONTENT_WIDTH,
+            DETAIL_OVERVIEW_LINES,
+            5,
+        )?;
+    }
+    Ok(())
 }
 
 /// Title and explanation of a failure, with what to do about it.
@@ -591,6 +714,13 @@ pub fn describe_error(locale: Locale, error: &RemoteError) -> (&'static str, Str
             pick(
                 "The download was stopped. Nothing half-written was left on the card.",
                 "Il download \u{00E8} stato interrotto. Sulla scheda non \u{00E8} rimasto nulla a met\u{00E0}.",
+            ),
+        ),
+        RemoteError::Busy => (
+            t(locale, "Already downloading", "Download gi\u{00E0} in corso"),
+            pick(
+                "Another download, perhaps started from the Wi-Fi page, is running. Try again when it ends.",
+                "\u{00C8} in corso un altro download, forse avviato dalla pagina Wi-Fi. Riprova quando finisce.",
             ),
         ),
     }

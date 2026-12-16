@@ -1396,6 +1396,7 @@ fn scenarios() -> Vec<(String, Arrange)> {
             &format!("upload-{name}"),
             Box::new(move |state| {
                 state.upload_selected = selected;
+                state.servers_configured = name != "usb";
                 if connected {
                     state.network.wifi_state = WifiConnectionState::Connected;
                     state.network.ssid =
@@ -1549,6 +1550,7 @@ fn remote_scenarios(add: &mut dyn FnMut(&str, Arrange)) {
             file_name: format!("{title}.{format}"),
             format: format.into(),
             size: (kind != EntryKind::Folder).then_some(1_843_200),
+            ..RemoteEntry::default()
         }
     }
 
@@ -1590,13 +1592,16 @@ fn remote_scenarios(add: &mut dyn FnMut(&str, Arrange)) {
                 false,
             ),
             row(
-                entry(
-                    "b",
-                    "Il nome della rosa, edizione annotata con un titolo lunghissimo",
-                    "Umberto Eco",
-                    EntryKind::Book,
-                    "epub",
-                ),
+                RemoteEntry {
+                    cover: "tag".into(),
+                    ..entry(
+                        "b",
+                        "Il nome della rosa, edizione annotata con un titolo lunghissimo",
+                        "Umberto Eco",
+                        EntryKind::Book,
+                        "epub",
+                    )
+                },
                 true,
             ),
             row(
@@ -1671,6 +1676,75 @@ fn remote_scenarios(add: &mut dyn FnMut(&str, Arrange)) {
         }),
     );
     add("remote-browse", Box::new(|state| browsing(state, None)));
+    // A striped stand-in for a server cover, so the audit shows where the
+    // thumbnail lands in its cell.
+    fn striped_cover() -> crate::cover_cache::CachedThumbnail {
+        let (width, height) = (
+            crate::cover_cache::THUMB_WIDTH,
+            crate::cover_cache::THUMB_HEIGHT,
+        );
+        let stride = usize::from(width).div_ceil(8);
+        let bits = (0..stride * usize::from(height))
+            .map(|index| {
+                if (index / stride) % 16 < 8 {
+                    0xF0
+                } else {
+                    0x0F
+                }
+            })
+            .collect();
+        crate::cover_cache::CachedThumbnail {
+            width,
+            height,
+            bits,
+            placeholder: false,
+        }
+    }
+    add(
+        "remote-browse-covers",
+        Box::new(|state| {
+            browsing(state, None);
+            let mut book = entry(
+                "b",
+                "Il nome della rosa, edizione annotata con un titolo lunghissimo",
+                "Umberto Eco",
+                EntryKind::Book,
+                "epub",
+            );
+            book.cover = "tag".into();
+            state.remote.store_cover(&book, Some(striped_cover()));
+        }),
+    );
+    add(
+        "remote-details-book",
+        Box::new(|state| {
+            browsing(state, None);
+            let mut book = entry(
+                "b",
+                "Il nome della rosa, edizione annotata con un titolo lunghissimo",
+                "Umberto Eco",
+                EntryKind::Book,
+                "epub",
+            );
+            book.cover = "tag".into();
+            book.year = Some(1980);
+            state.remote.store_cover(&book, Some(striped_cover()));
+            state.remote.view = RemoteView::Confirm(DownloadChoice::Entry(book.clone()));
+            state
+                .remote
+                .show_details(crate::remote_library::model::RemoteDetails {
+                    entry: book,
+                    overview: "Nel 1327, in un'abbazia benedettina dell'Italia settentrionale, \
+                        il francescano Guglielmo da Baskerville e il novizio Adso da Melk \
+                        indagano su una serie di morti misteriose. "
+                        .repeat(4),
+                    genres: vec!["Giallo".into(), "Romanzo storico".into()],
+                    authors: vec!["Umberto Eco".into()],
+                    narrators: Vec::new(),
+                    runtime_seconds: None,
+                });
+        }),
+    );
     add(
         "remote-browse-more",
         Box::new(|state| {
@@ -1713,6 +1787,7 @@ fn remote_scenarios(add: &mut dyn FnMut(&str, Arrange)) {
                         received: 3_500_000,
                         total: Some(12_400_000),
                     },
+                    742,
                 );
             }),
         );
@@ -1753,6 +1828,7 @@ fn remote_scenarios(add: &mut dyn FnMut(&str, Arrange)) {
         },
         RemoteError::Card(LONG_ERROR.into()),
         RemoteError::Cancelled,
+        RemoteError::Busy,
     ];
     for (index, error) in errors.into_iter().enumerate() {
         add(

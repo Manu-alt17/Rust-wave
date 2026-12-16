@@ -627,6 +627,7 @@ mod tests {
             ("upload", |state| {
                 state.network.ipv4_address = Some("192.168.1.42".into());
                 state.network.ssid = Some("CasaMia".into());
+                state.set_servers_configured(true);
                 state.router.navigate_to(ScreenRoute::Upload);
             }),
             ("upload-usb", |state| {

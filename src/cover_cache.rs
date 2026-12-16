@@ -227,6 +227,21 @@ impl CoverCache {
         })
     }
 
+    /// Store `book`'s Library thumbnail made from a cover picture that came
+    /// from elsewhere (a home server's), so the Library shows it at once
+    /// instead of extracting one from the book later. Decodes, so call it
+    /// from a PSRAM worker, never from an HTTP handler.
+    pub fn store_thumbnail_from_image(
+        &self,
+        book: &ReaderBook,
+        image: &[u8],
+    ) -> Result<CachedThumbnail, String> {
+        let thumbnail = thumbnail_from_image(image)?;
+        atomic_write(&self.cache_path(book), &write_cache_bytes(book, &thumbnail))
+            .map_err(|error| error.to_string())?;
+        Ok(thumbnail)
+    }
+
     /// Amortized generation step: builds at most one missing/stale thumbnail
     /// among `visible` (already narrowed by the caller to the Library
     /// screen's current page — lazy generation never runs ahead of what is
@@ -662,6 +677,13 @@ fn decode_and_dither_cover(bytes: &[u8], media_type: &str) -> Result<CachedThumb
         bits,
         placeholder: false,
     })
+}
+
+/// A Library-sized thumbnail from a JPEG or PNG picture, the same way a
+/// book's own cover is made: what the "From a server" list shows. Decodes,
+/// so it belongs in a PSRAM worker.
+pub fn thumbnail_from_image(image: &[u8]) -> Result<CachedThumbnail, String> {
+    decode_and_dither_cover(image, "")
 }
 
 /// Dispatch to the right decoder by sniffed magic bytes (falling back to the

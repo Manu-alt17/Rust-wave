@@ -125,17 +125,17 @@ pub fn render_continue_reading(
 }
 
 /// Left margin of the cover grid, matching the Home dashboard grid's margin.
-const LIBRARY_GRID_LEFT: i32 = 14;
+pub(crate) const LIBRARY_GRID_LEFT: i32 = 14;
 /// Top of the first section header. Matches the gap the Home dashboard uses
 /// right below the shared header (`home::CARD_TOP`) instead of leaving extra
 /// breathing room above the first "IN LETTURA" caption.
-const LIBRARY_GRID_TOP: i32 = 46;
+pub(crate) const LIBRARY_GRID_TOP: i32 = 46;
 /// Last pixel row cells may occupy, leaving room for the footer's "Tieni ●
 /// Opzioni" hold-SELECT hint below it ([`draw_library_footer`]). The "more
 /// below" chevron ([`draw_library_scroll_hint`]) lives inside the scrollbar
 /// gutter at the bottom of the track, not below `LIBRARY_GRID_BOTTOM`, so it
 /// doesn't need extra room reserved for it here.
-const LIBRARY_GRID_BOTTOM: i32 = 736;
+pub(crate) const LIBRARY_GRID_BOTTOM: i32 = 736;
 /// Covers per row. There are no Left/Right buttons on this hardware — only
 /// Up/Down/Select — so the grid is really one linear selection index walked
 /// in raster order, the same trick the Home dashboard grid already uses:
@@ -146,11 +146,11 @@ const LIBRARY_GRID_COLUMNS: usize = 2;
 /// the two columns, and a scrollbar gutter on the right fill the full 480px
 /// logical width exactly (14 + 218 + 6 + 218 = 456, leaving 24px for
 /// [`draw_library_scrollbar`]).
-const LIBRARY_CELL_WIDTH: i32 = 218;
-const LIBRARY_GRID_GAP_X: i32 = 6;
+pub(crate) const LIBRARY_CELL_WIDTH: i32 = 218;
+pub(crate) const LIBRARY_GRID_GAP_X: i32 = 6;
 /// Gap kept below every row (including the last one in a section) before
 /// whatever comes next — another row or the following section's header.
-const LIBRARY_GRID_GAP_Y: i32 = 8;
+pub(crate) const LIBRARY_GRID_GAP_Y: i32 = 8;
 /// Empty space kept between the cover thumbnail and the cell's selection
 /// border / text column on every side.
 const LIBRARY_COVER_PAD: i32 = 5;
@@ -202,7 +202,7 @@ const LIBRARY_HEADER_BELOW_GAP: i32 = 10;
 /// label drawn under it. `InProgress` carries the live percentage; the other
 /// two states are binary, so there's nothing left to show but the label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LibraryCellStatus {
+pub(crate) enum LibraryCellStatus {
     InProgress(u8),
     Completed,
     New,
@@ -310,6 +310,17 @@ fn push_library_rows(blocks: &mut Vec<LibraryBlock>, start: usize, end: usize) {
         });
         index += count;
     }
+}
+
+/// Height of one row of cover cells, gap below included: what the "From a
+/// server" grid lays out with too.
+pub(crate) fn cover_grid_row_height(state: &AppState) -> i32 {
+    library_metrics(state).row_height
+}
+
+/// Height of a section header above a cover grid.
+pub(crate) fn cover_grid_header_height(state: &AppState) -> i32 {
+    library_metrics(state).header_height
 }
 
 fn library_metrics(state: &AppState) -> LibraryMetrics {
@@ -620,7 +631,7 @@ fn draw_library_footer(
 /// Section header: an uppercase caption with a full-width underline beneath
 /// it, matching the two-section "Reading Now" / "Recent" grouping the
 /// reference redesign uses in place of one flat, undifferentiated grid.
-fn draw_library_section_header(
+pub(crate) fn draw_library_section_header(
     display: &mut OrientedFrameBuffer<'_>,
     state: &AppState,
     top: i32,
@@ -657,6 +668,40 @@ fn draw_library_cell(
     thumbnail: Option<&CachedThumbnail>,
     title: &str,
     status: LibraryCellStatus,
+) -> Result<(), Infallible> {
+    draw_cover_cell(
+        display,
+        state,
+        top_left,
+        cell_height,
+        selected,
+        thumbnail,
+        title,
+        CellCaption::Status(status),
+    )
+}
+
+/// What a cover cell shows under its cover.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CellCaption<'a> {
+    /// The Library's reading status bar.
+    Status(LibraryCellStatus),
+    /// One line of text, cut to the cell: the "From a server" grid's
+    /// format, size or "on the card".
+    Label(&'a str),
+}
+
+/// A cover cell: the Library's, and the "From a server" grid's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_cover_cell(
+    display: &mut OrientedFrameBuffer<'_>,
+    state: &AppState,
+    top_left: Point,
+    cell_height: i32,
+    selected: bool,
+    thumbnail: Option<&CachedThumbnail>,
+    title: &str,
+    caption: CellCaption<'_>,
 ) -> Result<(), Infallible> {
     let locale = state.regional.locale;
     let border = if selected {
@@ -729,16 +774,30 @@ fn draw_library_cell(
     let bar_row_top = top_left.y + LIBRARY_COVER_BLOCK_HEIGHT + LIBRARY_BAR_GAP;
     let bar_row_height =
         cell_height - LIBRARY_COVER_BLOCK_HEIGHT - LIBRARY_BAR_GAP - LIBRARY_CELL_BOTTOM_PAD;
-    draw_library_status_row(
-        display,
-        state,
-        text_left,
-        text_right,
-        bar_row_top,
-        bar_row_height,
-        status,
-        locale,
-    )?;
+    match caption {
+        CellCaption::Status(status) => draw_library_status_row(
+            display,
+            state,
+            text_left,
+            text_right,
+            bar_row_top,
+            bar_row_height,
+            status,
+            locale,
+        )?,
+        CellCaption::Label(label) => {
+            let style = state.display.body_style();
+            let inset = LIBRARY_BAR_INSET;
+            let line = crate::app::widgets::text::truncate_to_width(
+                style,
+                label,
+                text_right - text_left - 2 * inset,
+            );
+            let (ink_top, ink_bottom) = style.text_ink_bounds(&line);
+            let baseline = bar_row_top + bar_row_height / 2 - (ink_top + ink_bottom) / 2;
+            Text::new(&line, Point::new(text_left + inset, baseline), style).draw(display)?;
+        }
+    }
     Ok(())
 }
 

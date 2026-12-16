@@ -488,9 +488,12 @@ pub mod espidf {
     };
 
     use anyhow::{anyhow, bail, Context, Result};
-    use embedded_svc::{http::Method, io::Write as _};
+    use embedded_svc::{
+        http::{server::Request, Method},
+        io::Write as _,
+    };
     use esp_idf_svc::{
-        http::server::{Configuration, EspHttpServer},
+        http::server::{Configuration, EspHttpConnection, EspHttpServer},
         sys,
     };
     use log::{info, warn};
@@ -504,7 +507,12 @@ pub mod espidf {
     };
     use crate::remote_library::{
         config::{ServersConfig, SERVERS_CONFIG_PATH},
-        portal::{servers_json, trust_certificate, ServerForm, ServerTestState, MAX_FORM_BYTES},
+        portal::{
+            remote_details_json, remote_error_json, remote_rows_json, remote_servers_json,
+            servers_json, trust_certificate, ServerForm, ServerTestState, MAX_FORM_BYTES,
+        },
+        service::{self as remote_service, BrowseAnswer, BrowseOp, DownloadPhase, DownloadTarget},
+        RemoteError,
     };
     use crate::storage::SD_MOUNT_POINT;
 
@@ -583,6 +591,23 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 .card-actions{margin-top:auto;display:flex;gap:.4rem;flex-wrap:wrap}
 .card-actions .btn{flex:1;min-height:40px;padding:0 .4rem;font-size:.8rem}
 .card-actions .btn.wide{flex-basis:100%}
+.rm-cover img{image-rendering:auto}
+.rm-folder{font-size:2.4rem;color:var(--muted)}
+.rm-badge{font-size:.72rem;color:var(--muted)}
+.rm-badge.on{color:var(--ok)}
+.rm-card{cursor:pointer}
+.rm-card.off{opacity:.55}
+.rm-crumbs{display:flex;flex-wrap:wrap;gap:.3rem;align-items:center;font-size:.85rem;margin-bottom:.6rem}
+.rm-crumbs button{border:0;background:none;color:var(--accent);padding:.2rem;cursor:pointer;font-size:.85rem}
+.rm-progress{border:1px solid var(--border);border-radius:var(--radius);padding:.7rem;margin-bottom:.8rem;display:flex;flex-direction:column;gap:.4rem}
+.rm-progress .track{height:8px;background:var(--border);border-radius:4px;overflow:hidden}
+.rm-progress .track>i{display:block;height:100%;background:var(--accent);width:0%}
+.rm-detail{display:flex;gap:.9rem;align-items:flex-start}
+.rm-detail img{width:120px;border-radius:6px;border:1px solid var(--border);flex:none}
+.rm-detail dl{margin:0;font-size:.85rem;display:grid;grid-template-columns:auto 1fr;gap:.15rem .6rem}
+.rm-detail dt{color:var(--muted)}
+.rm-detail dd{margin:0}
+.rm-overview{font-size:.88rem;line-height:1.45;white-space:pre-line;max-height:40vh;overflow:auto}
 .book-card.fixed{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .fixed-badge{font-size:.8rem;font-weight:600;color:var(--accent)}
 .choice{display:flex;align-items:center;gap:.6rem;min-height:44px;cursor:pointer}
@@ -712,6 +737,7 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 <button class="tab" data-tab="wallpaper" onclick="showTab('wallpaper')" data-en="Wallpapers">Sfondi</button>
 <button class="tab" data-tab="files" onclick="showTab('files')" data-en="Files">File</button>
 <button class="tab" data-tab="wifi" onclick="showTab('wifi')">Wi-Fi</button>
+<button class="tab" data-tab="remote" onclick="showTab('remote')" data-en="From a server">Dal server</button>
 <button class="tab" data-tab="servers" onclick="showTab('servers')">Server</button>
 </nav>
 <div class="wrap" id="app">
@@ -818,6 +844,18 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 </div>
 </section>
 </div>
+<section id="tab-remote" class="tabpanel" hidden>
+<div class="card">
+<div class="row-flex" id="rmServers" style="margin-bottom:.6rem" hidden></div>
+<div class="rm-progress" id="rmDownload" hidden></div>
+<div class="rm-crumbs" id="rmCrumbs"></div>
+<div class="row-flex" id="rmSearchRow" style="margin-bottom:.8rem" hidden><input class="grow" id="rmSearch" type="search" placeholder="Cerca in questa libreria..." data-en-ph="Search this library..." onkeydown="if(event.key==='Enter')rmSearchGo()"><button class="btn" onclick="rmSearchGo()" data-en="Search">Cerca</button></div>
+<div id="rmWhole"></div>
+<div class="book-grid" id="rmGrid"></div>
+<button class="btn" id="rmMore" style="margin-top:.8rem" hidden onclick="rmFetch(true)" data-en="Show more">Mostra altri</button>
+<p class="hint" data-en="The device downloads straight from the server onto its card: the phone only chooses. EPUB and TXT go into Books, MP3 into Audiobooks.">Il dispositivo scarica direttamente dal server sulla sua scheda: il telefono sceglie soltanto. EPUB e TXT vanno in Books, gli MP3 in Audiobooks.</p>
+</div>
+</section>
 <section id="tab-servers" class="tabpanel" hidden>
 <div class="card">
 <h2 data-en="Home servers">Server di casa</h2>
@@ -2305,6 +2343,180 @@ function applyLang(){
   document.querySelectorAll('[data-en-ph]').forEach(el=>{el.placeholder=el.dataset.enPh});
   document.querySelectorAll('[data-en-label]').forEach(el=>{el.setAttribute('aria-label',el.dataset.enLabel)});
 }
+// --- dal server: sfogliare un server di casa e farlo scaricare al
+// dispositivo. Le chiavi e le sessioni restano sul dispositivo: la pagina
+// chiede tutto a /api/remote/*, anche le copertine.
+let rm={servers:null,server:null,stack:[],items:[],next:null,poll:null,generation:null};
+const RM_FAIL={
+  offline:['Il dispositivo è collegato con il suo hotspot, non alla rete di casa: da lì il server non si raggiunge. Collegalo alla tua rete Wi-Fi e riapri questa pagina.','The device is on its own hotspot, not on your home network: the server cannot be reached from there. Connect it to your Wi-Fi network and open this page again.'],
+  unauthorized:['Utente, password o chiave non accettati dal server. Correggili nella scheda Server.','The server did not accept the user, password or key. Fix them in the Server tab.'],
+  credentials:['Per questo server non sono salvati utente o chiave. Aggiungili nella scheda Server.','No user or key is saved for this server. Add them in the Server tab.'],
+  forbidden:['Questo account non può scaricare. In Jellyfin: Dashboard, Utenti, il tuo utente, attiva «Consenti il download dei contenuti multimediali».','This account may not download. In Jellyfin: Dashboard, Users, your user, turn on "Allow media downloading".'],
+  certificate:['Il certificato del server non è tra quelli fidati. Nella scheda Server tocca Prova, poi Fidati.','The server certificate is not trusted. In the Server tab tap Test, then Trust.'],
+  network:['Il server non risponde. Controlla che sia acceso e che l\'indirizzo nella scheda Server sia giusto.','The server does not answer. Check that it is on and that its address in the Server tab is right.'],
+  busy:['Il dispositivo sta già scaricando un altro libro. Aspetta che finisca.','The device is already downloading another book. Wait for it to end.'],
+  'no-space':['Sulla scheda del dispositivo non c\'è abbastanza spazio.','There is not enough space on the device card.'],
+  card:['Il dispositivo non è riuscito a scrivere il file sulla scheda.','The device could not write the file to its card.'],
+  cancelled:['Download annullato.','Download cancelled.'],
+  'not-found':['Il server non trova più questo elemento.','The server no longer has this item.'],
+  status:['Il server ha risposto con un errore.','The server answered with an error.'],
+  parse:['Il server ha risposto in modo inatteso.','The server answered in an unexpected way.']
+};
+function rmFailText(v){let m=RM_FAIL[v.error];return m?L(m[0],m[1]):L('Non riuscito: ','Failed: ')+(v.detail||v.error)}
+async function rmGet(url){let v=JSON.parse(await api(url));if(v&&v.error)throw {rm:v};return v}
+function rmExplain(e){return e&&e.rm?rmFailText(e.rm):explainError(e)}
+function rmCoverUrl(it,w,h){return '/api/remote/cover?server='+enc(rm.server)+'&id='+enc(it.id)+'&tag='+enc(it.cover)+'&w='+w+'&h='+h}
+function rmTop(){return rm.stack[rm.stack.length-1]}
+async function rmShow(){
+  rmWatch();
+  if(rm.servers===null)await rmLoadServers();
+  else rmRender();
+}
+async function rmLoadServers(){
+  $('rmGrid').innerHTML='<p class="hint">'+L('Caricamento…','Loading…')+'</p>';
+  try{
+    let v=await rmGet('/api/remote/servers');
+    rm.servers=v.servers;
+  }catch(e){rm.servers=null;$('rmGrid').innerHTML='<p class="hint">'+escapeHtml(rmExplain(e))+'</p>';return}
+  let box=$('rmServers');
+  box.hidden=rm.servers.length<2;
+  box.innerHTML=rm.servers.map((s,i)=>'<button class="btn small" data-i="'+i+'" onclick="rmOpenServer(rm.servers[this.dataset.i].name)">'+escapeHtml(s.name)+'</button>').join('');
+  if(!rm.servers.length){
+    $('rmCrumbs').innerHTML='';$('rmSearchRow').hidden=true;$('rmWhole').innerHTML='';$('rmMore').hidden=true;
+    $('rmGrid').innerHTML='<p class="hint">'+L('Nessun server salvato. Aggiungine uno nella scheda Server: funzionano Jellyfin ed Emby.','No server saved. Add one in the Server tab: Jellyfin and Emby are supported.')+'</p>';
+    return;
+  }
+  rmOpenServer(rm.servers[0].name);
+}
+function rmOpenServer(name){
+  rm.server=name;
+  rm.stack=[{id:null,title:name,library:null,query:''}];
+  rmFetch(false);
+}
+async function rmFetch(append){
+  let top=rmTop();
+  let start=append?rm.next:0;
+  if(!append){rm.items=[];$('rmGrid').innerHTML='<p class="hint">'+L('Caricamento…','Loading…')+'</p>';$('rmWhole').innerHTML='';}
+  let url='/api/remote/browse?server='+enc(rm.server)+'&start='+(start||0);
+  if(top.id)url+='&folder='+enc(top.id);
+  if(top.query)url+='&q='+enc(top.query);
+  try{
+    let v=await rmGet(url);
+    rm.items=append?rm.items.concat(v.items):v.items;
+    rm.next=v.next;
+  }catch(e){$('rmGrid').innerHTML='<p class="hint">'+escapeHtml(rmExplain(e))+'</p>';$('rmMore').hidden=true;return}
+  rmRender();
+}
+function rmRender(){
+  let top=rmTop();
+  if(!top)return;
+  $('rmCrumbs').innerHTML=rm.stack.map((lv,i)=>(i?'<span>›</span>':'')+(i<rm.stack.length-1?'<button data-i="'+i+'" onclick="rmGoTo(+this.dataset.i)">'+escapeHtml(lv.title)+'</button>':'<b>'+escapeHtml(lv.title)+'</b>')).join(' ');
+  $('rmSearchRow').hidden=!top.library;
+  if(!top.query)$('rmSearch').value='';
+  let tracks=rm.items.filter(it=>it.kind==='audio'&&it.supported);
+  $('rmWhole').innerHTML=(top.id&&!top.query&&tracks.length>=2)?'<div class="row-flex" style="margin-bottom:.8rem"><button class="btn primary" onclick="rmDownloadFolder()">'+L('Scarica tutto l\'audiolibro','Download the whole audiobook')+'</button><span class="hint">'+tracks.length+(rm.next!==null?'+':'')+' '+L('tracce MP3, in Audiobooks','MP3 tracks, into Audiobooks')+'</span></div>':'';
+  let html='';
+  rm.items.forEach((it,i)=>{
+    let cover=it.cover?'<img src="'+rmCoverUrl(it,208,252)+'" alt="" loading="lazy" onerror="this.parentElement.classList.add(\'empty\')">':'';
+    let empty=it.kind==='folder'?'<span class="rm-folder">📁</span>':'';
+    let line=it.kind==='folder'?L('Cartella','Folder'):[it.format,it.size?formatBytes(it.size):''].filter(Boolean).join(' · ');
+    let badge=!it.supported?'<span class="rm-badge">'+L('Formato non supportato','Format not supported')+'</span>':it.on_card?'<span class="rm-badge on">'+L('Sul dispositivo','On the device')+'</span>':'';
+    html+='<div class="book-card rm-card'+(it.supported?'':' off')+'" data-i="'+i+'" onclick="rmPick(+this.dataset.i)"><div class="book-cover rm-cover'+(it.cover?'':' empty')+'" data-empty="'+(it.kind==='folder'?'':escapeHtml(it.title))+'">'+cover+empty+'</div><div class="book-title">'+escapeHtml(it.title)+'</div>'+(it.author?'<div class="hint" style="margin:0">'+escapeHtml(it.author)+'</div>':'')+'<div class="hint" style="margin:0">'+escapeHtml(line)+'</div>'+badge+'</div>';
+  });
+  $('rmGrid').innerHTML=html||'<p class="hint">'+(top.query?L('Nessun risultato.','No results.'):top.id?L('Questa cartella è vuota.','This folder is empty.'):L('Questo server non ha librerie di libri. In Jellyfin aggiungine una da Dashboard, Librerie, con tipo di contenuto «Libri».','This server has no library of books. In Jellyfin add one from Dashboard, Libraries, with the content type "Books".'))+'</p>';
+  $('rmMore').hidden=rm.next===null||rm.next===undefined;
+}
+function rmGoTo(i){rm.stack=rm.stack.slice(0,i+1);rmFetch(false)}
+function rmSearchGo(){
+  let q=$('rmSearch').value.trim();
+  let top=rmTop();
+  if(!top||!top.library)return;
+  // A new search replaces the previous one, from the library.
+  while(rm.stack.length>1&&rmTop().query)rm.stack.pop();
+  if(!q){rmFetch(false);return}
+  rm.stack.push({id:top.library,title:'«'+q+'»',library:top.library,query:q});
+  rmFetch(false);
+}
+function rmPick(i){
+  let it=rm.items[i];
+  if(!it)return;
+  let top=rmTop();
+  if(it.kind==='folder'){
+    rm.stack.push({id:it.id,title:it.title,library:top.library||it.id,query:''});
+    rmFetch(false);
+    return;
+  }
+  if(!it.supported){toast(L('Il dispositivo apre libri EPUB e TXT e audiolibri MP3, non '+it.format+'.','The device opens EPUB and TXT books and MP3 audiobooks, not '+it.format+'.'),{error:true});return}
+  rmDetails(it);
+}
+function rmDuration(s){let m=Math.max(1,Math.round(s/60));return m>=60?Math.floor(m/60)+' h '+(m%60)+' min':m+' min'}
+async function rmDetails(it){
+  let sheet=openSheet('<h2>'+escapeHtml(it.title)+'</h2><p class="hint">'+L('Caricamento…','Loading…')+'</p>');
+  let d=it;
+  try{d=await rmGet('/api/remote/item?server='+enc(rm.server)+'&id='+enc(it.id))}catch(e){toast(rmExplain(e),{error:true})}
+  if(!document.body.contains(sheet))return;
+  let rows=[];
+  let add=(k,v)=>{if(v)rows.push('<dt>'+escapeHtml(k)+'</dt><dd>'+escapeHtml(v)+'</dd>')};
+  add(L('Autore','Author'),(d.authors&&d.authors.length?d.authors.join(', '):d.author));
+  add(L('Letto da','Read by'),(d.narrators&&d.narrators.length?d.narrators.join(', '):d.narrator));
+  add(L('Anno','Year'),d.year?String(d.year):'');
+  add(L('Generi','Genres'),(d.genres||[]).join(', '));
+  add(L('Durata','Length'),d.runtime?rmDuration(d.runtime):'');
+  add(L('Formato','Format'),[d.format,d.size?formatBytes(d.size):''].filter(Boolean).join(' · '));
+  add(L('Va in','Goes into'),d.kind==='audio'?'Audiobooks':'Books');
+  let img=d.cover?'<img src="'+rmCoverUrl(d,400,484)+'" alt="">':'';
+  let note=d.on_card?'<p class="hint">'+L('Un file con questo nome è già sul dispositivo: la nuova copia prende un numero.','A file of this name is already on the device: the new copy gets a number.')+'</p>':'';
+  sheet.innerHTML='<h2>'+escapeHtml(d.title)+'</h2><div class="rm-detail">'+img+'<dl>'+rows.join('')+'</dl></div>'+(d.overview?'<p class="rm-overview">'+escapeHtml(d.overview)+'</p>':'')+note+'<div class="actions"><button class="btn" id="rmClose">'+L('Chiudi','Close')+'</button><button class="btn primary" id="rmGo">'+L('Scarica sul dispositivo','Download to the device')+'</button></div>';
+  sheet.querySelector('#rmClose').onclick=closeSheet;
+  sheet.querySelector('#rmGo').onclick=()=>{closeSheet();rmStartDownload('&id='+enc(d.id)+'&title='+enc(d.title))};
+}
+function rmDownloadFolder(){
+  let top=rmTop();
+  rmStartDownload('&id='+enc(top.id)+'&folder=1&title='+enc(top.title));
+}
+async function rmStartDownload(params){
+  try{
+    await rmGet('/api/remote/download?server='+enc(rm.server)+params);
+    toast(L('Il dispositivo sta scaricando.','The device is downloading.'));
+  }catch(e){toast(rmExplain(e),{error:true});return}
+  rmWatch();
+}
+// Segue il download del dispositivo, anche quello avviato dal dispositivo.
+async function rmWatch(){
+  if(rm.poll)return;
+  let tick=async()=>{
+    let v;
+    try{v=JSON.parse(await api('/api/remote/status'))}catch(e){rm.poll=null;return}
+    let box=$('rmDownload');
+    if(v.phase==='running'){
+      let pct=v.total?Math.min(100,Math.round(v.received*100/v.total)):0;
+      let parts=[formatBytes(v.received)+(v.total?' / '+formatBytes(v.total):''),v.kbps>=1024?(v.kbps/1024).toFixed(1)+' MB/s':v.kbps+' KB/s'];
+      if(v.files>1)parts.unshift(L('Traccia ','Track ')+(v.file+1)+L(' di ',' of ')+v.files);
+      box.hidden=false;
+      box.innerHTML='<b>'+escapeHtml(v.title)+'</b><div class="track"><i style="width:'+pct+'%"></i></div><div class="row-flex"><span class="hint grow" style="margin:0">'+escapeHtml(parts.join(' · '))+'</span><button class="btn small danger" onclick="rmCancel()">'+L('Annulla','Cancel')+'</button></div>';
+      rm.generation=v.generation;
+      rm.poll=setTimeout(tick,1000);
+      return;
+    }
+    rm.poll=null;
+    if(rm.generation!==null&&v.generation===rm.generation){
+      rm.generation=null;
+      if(v.phase==='done'){
+        box.hidden=false;
+        box.innerHTML='<b>'+escapeHtml(v.title)+'</b><span class="hint" style="margin:0">'+L('Scaricato sul dispositivo.','Downloaded to the device.')+'</span>';
+        toast(L('Scaricato: ','Downloaded: ')+v.title);
+        fetchSpace();
+        if(activeTab==='remote'&&rm.stack.length)rmFetch(false);
+      }else if(v.phase==='failed'){
+        box.hidden=false;
+        box.innerHTML='<b>'+escapeHtml(v.title)+'</b><span class="hint" style="margin:0">'+escapeHtml(rmFailText(v))+'</span>';
+      }
+    }else{box.hidden=true}
+  };
+  rm.poll=setTimeout(tick,0);
+}
+async function rmCancel(){try{await api('/api/remote/cancel',{method:'POST'})}catch(e){toast(explainError(e),{error:true})}}
+
 function showTab(name){
   closeMenu();
   document.querySelectorAll('.tabpanel').forEach(el=>{el.hidden=true});
@@ -2318,6 +2530,7 @@ function showTab(name){
   else if(name==='files')fxOpen(fx.path,true);
   else if(name==='wifi')wifiShow();
   else if(name==='servers')srvLoad();
+  else if(name==='remote')rmShow();
 }
 function refreshActiveTab(){fxCounts.clear();showTab(activeTab);fetchSpace()}
 async function initApp(){
@@ -2499,7 +2712,7 @@ initApp();
                 task_caps: esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
                 max_open_sockets: 4,
                 max_sessions: 4,
-                max_uri_handlers: 26,
+                max_uri_handlers: 34,
                 // esp-idf-svc's default, spelled out because the hotspot
                 // depends on it: when all sockets are taken, the least
                 // recently used one makes room for a new connection.
@@ -2867,6 +3080,185 @@ initApp();
                 Ok::<(), anyhow::Error>(())
             })?;
 
+            // The "From a server" tab: the page browses a home server
+            // through the device, which holds the keys and the sessions and
+            // downloads straight onto the card. The network work runs on the
+            // remote service's workers; a handler only waits for the answer.
+            // Failures come back as `200 {"error": code}`, so the page can
+            // explain them.
+            let remote_shared = Arc::clone(&shared);
+            server.fn_handler("/api/remote/servers", Method::Get, move |request| {
+                lock(&remote_shared).touch_activity();
+                let body =
+                    remote_answer(&remote_shared, BrowseOp::Servers, |answer| match answer {
+                        BrowseAnswer::Servers(rows) => Some(remote_servers_json(&rows)),
+                        _ => None,
+                    });
+                write_json(request, &body)
+            })?;
+
+            let browse_shared = Arc::clone(&shared);
+            server.fn_handler("/api/remote/browse", Method::Get, move |request| {
+                lock(&browse_shared).touch_activity();
+                let uri = request.uri().to_string();
+                let server = required_query(&uri, "server")?;
+                let start = query_value(&uri, "start")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let folder = query_value(&uri, "folder").filter(|value| !value.is_empty());
+                let query = query_value(&uri, "q").filter(|value| !value.trim().is_empty());
+                let op = match (query, folder) {
+                    (Some(query), Some(library)) => BrowseOp::Search {
+                        server,
+                        library,
+                        query: query.trim().to_string(),
+                        start,
+                    },
+                    (_, Some(id)) => BrowseOp::Folder { server, id, start },
+                    (_, None) => BrowseOp::Libraries { server },
+                };
+                let body = remote_answer(&browse_shared, op, |answer| match answer {
+                    BrowseAnswer::Rows((page, rows)) => Some(remote_rows_json(&page, &rows)),
+                    _ => None,
+                });
+                write_json(request, &body)
+            })?;
+
+            let item_shared = Arc::clone(&shared);
+            server.fn_handler("/api/remote/item", Method::Get, move |request| {
+                lock(&item_shared).touch_activity();
+                let uri = request.uri().to_string();
+                let op = BrowseOp::Details {
+                    server: required_query(&uri, "server")?,
+                    id: required_query(&uri, "id")?,
+                };
+                let body = remote_answer(&item_shared, op, |answer| match answer {
+                    BrowseAnswer::Details(details, on_card) => {
+                        Some(remote_details_json(&details, on_card))
+                    }
+                    _ => None,
+                });
+                write_json(request, &body)
+            })?;
+
+            // The cover as the server sends it, resized: JPEG bytes passed
+            // through, never decoded here. The URL holds the picture's tag,
+            // so the browser may keep it.
+            let cover_remote_shared = Arc::clone(&shared);
+            server.fn_handler("/api/remote/cover", Method::Get, move |request| {
+                lock(&cover_remote_shared).touch_activity();
+                let uri = request.uri().to_string();
+                let size = |key: &str, default: u16| {
+                    query_value(&uri, key)
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .map_or(default, |value| value.clamp(32, 600))
+                };
+                let op = BrowseOp::Cover {
+                    server: required_query(&uri, "server")?,
+                    id: required_query(&uri, "id")?,
+                    tag: query_value(&uri, "tag").unwrap_or_default(),
+                    size: (size("w", 208), size("h", 252)),
+                };
+                if remote_hotspot(&cover_remote_shared) {
+                    request.into_status_response(404)?;
+                    return Ok::<(), anyhow::Error>(());
+                }
+                let Some(service) = remote_service::installed() else {
+                    request.into_status_response(404)?;
+                    return Ok(());
+                };
+                match service.browse_blocking(op) {
+                    Ok(BrowseAnswer::Image(bytes)) => {
+                        request
+                            .into_response(
+                                200,
+                                Some("OK"),
+                                &[
+                                    ("Content-Type", "image/jpeg"),
+                                    ("Cache-Control", "private, max-age=86400"),
+                                ],
+                            )?
+                            .write_all(&bytes)?;
+                    }
+                    _ => {
+                        request.into_status_response(404)?;
+                    }
+                }
+                Ok(())
+            })?;
+
+            let remote_download_shared = Arc::clone(&shared);
+            server.fn_handler("/api/remote/download", Method::Post, move |request| {
+                ensure_same_origin(request.header("Origin"), request.header("Host"))?;
+                lock(&remote_download_shared).touch_activity();
+                let uri = request.uri().to_string();
+                let server = required_query(&uri, "server")?;
+                let id = required_query(&uri, "id")?;
+                let title = query_value(&uri, "title").unwrap_or_default();
+                let whole_folder = query_value(&uri, "folder").as_deref() == Some("1");
+                let body = if remote_hotspot(&remote_download_shared) {
+                    remote_error_json(&RemoteError::Offline)
+                } else if let Some(service) = remote_service::installed() {
+                    let target = if whole_folder {
+                        DownloadTarget::Choice(crate::app::remote::DownloadChoice::Folder {
+                            id,
+                            title: title.clone(),
+                        })
+                    } else {
+                        DownloadTarget::Item(id)
+                    };
+                    if service.start_download(&server, target, &title) {
+                        info!("rustmix-wave=wifi-transfer-server action=remote-download-started");
+                        r#"{"started":true}"#.to_string()
+                    } else {
+                        remote_error_json(&RemoteError::Busy)
+                    }
+                } else {
+                    remote_error_json(&RemoteError::Network("remote service not running".into()))
+                };
+                write_json(request, &body)
+            })?;
+
+            let remote_status_shared = Arc::clone(&shared);
+            server.fn_handler("/api/remote/status", Method::Get, move |request| {
+                lock(&remote_status_shared).touch_activity();
+                let body = match remote_service::installed().map(|service| service.status()) {
+                    Some(status) => {
+                        let (phase, error, files) = match &status.phase {
+                            DownloadPhase::Idle => ("idle", None, 0),
+                            DownloadPhase::Running => ("running", None, 0),
+                            DownloadPhase::Done { files, .. } => ("done", None, *files),
+                            DownloadPhase::Failed(error) => ("failed", Some(error), 0),
+                        };
+                        serde_json::json!({
+                            "generation": status.generation,
+                            "phase": phase,
+                            "server": status.server,
+                            "title": status.title,
+                            "file": status.progress.file,
+                            "files": status.progress.files.max(files),
+                            "received": status.progress.received,
+                            "total": status.progress.total,
+                            "kbps": status.kbps,
+                            "error": error.map(crate::remote_library::portal::error_code),
+                            "detail": error.map(ToString::to_string),
+                        })
+                        .to_string()
+                    }
+                    None => r#"{"phase":"idle"}"#.to_string(),
+                };
+                write_json(request, &body)
+            })?;
+
+            server.fn_handler("/api/remote/cancel", Method::Post, move |request| {
+                ensure_same_origin(request.header("Origin"), request.header("Host"))?;
+                if let Some(service) = remote_service::installed() {
+                    service.cancel_download();
+                }
+                request.into_ok_response()?.write_all(b"cancelled")?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
             // The sleep screen, set on the page: what standby shows and,
             // when it is always the same wallpaper, which one. Only asked
             // for here: the display settings and the wallpaper catalog
@@ -3119,6 +3511,47 @@ initApp();
         } else {
             bail!("request from another site refused")
         }
+    }
+
+    /// Whether the page is reached through the device's own hotspot: then
+    /// no home server is in reach.
+    fn remote_hotspot(shared: &Arc<Mutex<SharedStatus>>) -> bool {
+        lock(shared).snapshot.ap_ssid.is_some()
+    }
+
+    /// Ask the remote service and turn its answer into the page's JSON with
+    /// `render`, or into `{"error": ...}`.
+    fn remote_answer(
+        shared: &Arc<Mutex<SharedStatus>>,
+        op: BrowseOp,
+        render: impl FnOnce(BrowseAnswer) -> Option<String>,
+    ) -> String {
+        if remote_hotspot(shared) {
+            return remote_error_json(&RemoteError::Offline);
+        }
+        let Some(service) = remote_service::installed() else {
+            return remote_error_json(&RemoteError::Network("remote service not running".into()));
+        };
+        match service.browse_blocking(op) {
+            Ok(answer) => render(answer).unwrap_or_else(|| {
+                remote_error_json(&RemoteError::Parse("unexpected answer".into()))
+            }),
+            Err(error) => remote_error_json(&error),
+        }
+    }
+
+    fn write_json(request: Request<&mut EspHttpConnection<'_>>, body: &str) -> Result<()> {
+        request
+            .into_response(
+                200,
+                Some("OK"),
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cache-Control", "no-store"),
+                ],
+            )?
+            .write_all(body.as_bytes())?;
+        Ok(())
     }
 
     fn required_query(uri: &str, key: &str) -> Result<String> {

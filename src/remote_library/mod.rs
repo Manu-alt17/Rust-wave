@@ -19,6 +19,8 @@ pub mod url;
 
 #[cfg(target_os = "espidf")]
 pub mod espidf;
+#[cfg(target_os = "espidf")]
+pub mod service;
 
 use core::fmt;
 use std::{
@@ -105,8 +107,10 @@ pub enum RemoteError {
     },
     /// Writing to the card failed.
     Card(String),
-    /// The user pressed BOOT.
+    /// The user pressed BOOT, or Cancel on the Wi-Fi page.
     Cancelled,
+    /// Another download is running: one at a time.
+    Busy,
 }
 
 impl RemoteError {
@@ -144,6 +148,7 @@ impl fmt::Display for RemoteError {
             }
             Self::Card(error) => write!(formatter, "card write failed: {error}"),
             Self::Cancelled => formatter.write_str("cancelled"),
+            Self::Busy => formatter.write_str("another download is running"),
         }
     }
 }
@@ -216,6 +221,11 @@ pub fn download_files(
     let result = (|| {
         if let Some(folder) = created_folder {
             fs::create_dir_all(folder).map_err(|error| RemoteError::Card(error.to_string()))?;
+            // Taken away only once every track is in: a folder found with
+            // it at boot is an audiobook cut short (see
+            // `remove_interrupted_downloads`).
+            fs::write(folder.join(INCOMPLETE_MARKER), b"")
+                .map_err(|error| RemoteError::Card(error.to_string()))?;
         }
         for (index, item) in items.iter().enumerate() {
             let part = part_path(&item.target);
@@ -261,7 +271,12 @@ pub fn download_files(
         Ok(())
     })();
     match result {
-        Ok(()) => Ok(done),
+        Ok(()) => {
+            if let Some(folder) = created_folder {
+                let _ = fs::remove_file(folder.join(INCOMPLETE_MARKER));
+            }
+            Ok(done)
+        }
         Err(error) => {
             match created_folder {
                 Some(folder) => {
@@ -276,6 +291,57 @@ pub fn download_files(
             Err(error)
         }
     }
+}
+
+/// Left in a folder of tracks while it is being downloaded.
+pub const INCOMPLETE_MARKER: &str = ".download-incomplete";
+
+/// What a download cut short by a reboot, a standby or a flat battery left
+/// behind, removed at boot: `.part` files in `Books` and `Audiobooks` and
+/// in the folders one level down, and every folder of tracks still holding
+/// [`INCOMPLETE_MARKER`] (half an audiobook would otherwise be listed as a
+/// whole one). Returns how many files and folders went.
+pub fn remove_interrupted_downloads(card_root: &Path) -> usize {
+    fn is_part(path: &Path) -> bool {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("part"))
+    }
+    fn remove_parts(folder: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && is_part(path))
+            .filter(|path| fs::remove_file(path).is_ok())
+            .count()
+    }
+    let mut removed = 0;
+    for library in [
+        crate::sd_layout::BOOKS_FOLDER,
+        crate::sd_layout::AUDIOBOOKS_FOLDER,
+    ] {
+        let library = card_root.join(library);
+        removed += remove_parts(&library);
+        let Ok(entries) = fs::read_dir(&library) else {
+            continue;
+        };
+        for folder in entries.flatten().map(|entry| entry.path()) {
+            if !folder.is_dir() {
+                continue;
+            }
+            if folder.join(INCOMPLETE_MARKER).is_file() {
+                if fs::remove_dir_all(&folder).is_ok() {
+                    removed += 1;
+                }
+            } else {
+                removed += remove_parts(&folder);
+            }
+        }
+    }
+    removed
 }
 
 /// `Dune.epub` -> `Dune.epub.part`: an extension no library lists.
@@ -463,5 +529,36 @@ pub(crate) mod tests {
         assert!(!dir.join("a.epub").exists());
         assert!(!dir.join("b.epub.part").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_downloads_are_cleared_at_boot() {
+        let root = std::env::temp_dir().join(format!("rustmix-interrupted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let books = root.join("Books");
+        let audio = root.join("Audiobooks");
+        let half = audio.join("Dune");
+        let whole = audio.join("Emma");
+        for folder in [&books, &half, &whole] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(books.join("Dune.epub.part"), b"x").unwrap();
+        fs::write(books.join("Emma.epub"), b"x").unwrap();
+        fs::write(half.join("01.mp3"), b"x").unwrap();
+        fs::write(half.join("02.mp3.part"), b"x").unwrap();
+        fs::write(half.join(INCOMPLETE_MARKER), b"").unwrap();
+        fs::write(whole.join("01.mp3"), b"x").unwrap();
+        fs::write(whole.join("02.mp3.PART"), b"x").unwrap();
+
+        assert_eq!(remove_interrupted_downloads(&root), 3);
+        assert!(!books.join("Dune.epub.part").exists());
+        assert!(books.join("Emma.epub").exists());
+        assert!(!half.exists());
+        assert!(whole.join("01.mp3").exists());
+        assert!(!whole.join("02.mp3.PART").exists());
+        assert_eq!(remove_interrupted_downloads(&root), 0);
+        // Nothing to do on a card without the libraries.
+        assert_eq!(remove_interrupted_downloads(&root.join("missing")), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 }

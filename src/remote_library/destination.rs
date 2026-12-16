@@ -168,7 +168,7 @@ mod tests {
             kind: EntryKind::Book,
             file_name: "Dune.epub".into(),
             format: "epub".into(),
-            size: None,
+            ..RemoteEntry::default()
         };
         assert!(is_on_card(&root, &entry));
         entry.kind = EntryKind::Audio;

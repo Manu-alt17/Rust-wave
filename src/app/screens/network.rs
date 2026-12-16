@@ -380,9 +380,16 @@ pub fn render_wifi_transfer(
             )?;
         }
     } else if ready {
+        // A download from a home server, started from the page, says how
+        // far it got here instead of the page's own last action.
+        let status = state
+            .remote
+            .background_download
+            .clone()
+            .unwrap_or_else(|| wifi_transfer_status_text(transfer, locale));
         baseline = draw_paragraph(
             display,
-            &wifi_transfer_status_text(transfer, locale),
+            &status,
             CONTENT_LEFT,
             baseline,
             body,

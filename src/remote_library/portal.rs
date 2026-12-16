@@ -227,7 +227,10 @@ pub fn error_code(error: &RemoteError) -> &'static str {
         RemoteError::Status(_) => "status",
         RemoteError::Network(_) => "network",
         RemoteError::Parse(_) | RemoteError::TooLarge => "parse",
-        RemoteError::NoSpace { .. } | RemoteError::Card(_) | RemoteError::Cancelled => "other",
+        RemoteError::NoSpace { .. } => "no-space",
+        RemoteError::Card(_) => "card",
+        RemoteError::Cancelled => "cancelled",
+        RemoteError::Busy => "busy",
     }
 }
 
@@ -296,8 +299,120 @@ pub fn trust_certificate(
     Ok(())
 }
 
+/// The Wi-Fi page's "From a server" tab: the JSON its endpoints answer.
+/// Lists carry only what the server shows any client; never a key or a
+/// session.
+#[must_use]
+pub fn remote_servers_json(rows: &[crate::app::remote::RemoteServerRow]) -> String {
+    let servers: Vec<Value> = rows
+        .iter()
+        .map(|row| json!({"name": row.name, "kind": row.kind.label()}))
+        .collect();
+    json!({ "servers": servers }).to_string()
+}
+
+fn entry_json(entry: &super::model::RemoteEntry, on_card: bool) -> Value {
+    use super::model::EntryKind;
+    json!({
+        "id": entry.id,
+        "title": entry.title,
+        "author": entry.author,
+        "narrator": entry.narrator,
+        "kind": match entry.kind {
+            EntryKind::Folder => "folder",
+            EntryKind::Book => "book",
+            EntryKind::Audio => "audio",
+        },
+        "format": entry.format_label(),
+        "size": entry.size,
+        "year": entry.year,
+        "cover": entry.cover,
+        "supported": entry.is_supported(),
+        "on_card": on_card,
+    })
+}
+
+/// One page of a list: `{"items": [...], "next": start or null}`.
+#[must_use]
+pub fn remote_rows_json(
+    page: &super::model::RemotePage,
+    rows: &[crate::app::remote::RemoteRow],
+) -> String {
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| entry_json(&row.entry, row.on_card))
+        .collect();
+    json!({ "items": items, "next": page.next_start }).to_string()
+}
+
+/// One item's detail card.
+#[must_use]
+pub fn remote_details_json(details: &super::model::RemoteDetails, on_card: bool) -> String {
+    let mut value = entry_json(&details.entry, on_card);
+    value["overview"] = json!(details.overview);
+    value["genres"] = json!(details.genres);
+    value["authors"] = json!(details.authors);
+    value["narrators"] = json!(details.narrators);
+    value["runtime"] = json!(details.runtime_seconds);
+    value.to_string()
+}
+
+/// A failure, as the page explains it: a code it knows and the detail.
+#[must_use]
+pub fn remote_error_json(error: &RemoteError) -> String {
+    json!({ "error": error_code(error), "detail": error.to_string() }).to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_lists_and_details_as_the_page_reads_them() {
+        use crate::{
+            app::remote::RemoteRow,
+            remote_library::model::{EntryKind, RemoteDetails, RemoteEntry, RemotePage},
+        };
+        let entry = RemoteEntry {
+            id: "e1".into(),
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+            kind: EntryKind::Book,
+            file_name: "Dune.epub".into(),
+            format: "epub".into(),
+            size: Some(1024),
+            cover: "tag".into(),
+            year: Some(1965),
+            narrator: String::new(),
+        };
+        let page = RemotePage {
+            entries: vec![entry.clone()],
+            next_start: Some(40),
+        };
+        let rows = vec![RemoteRow {
+            entry: entry.clone(),
+            on_card: true,
+        }];
+        let value: Value = serde_json::from_str(&remote_rows_json(&page, &rows)).unwrap();
+        assert_eq!(value["next"], 40);
+        let item = &value["items"][0];
+        assert_eq!(item["kind"], "book");
+        assert_eq!(item["format"], "EPUB");
+        assert_eq!(item["cover"], "tag");
+        assert_eq!(item["supported"], true);
+        assert_eq!(item["on_card"], true);
+        let details = RemoteDetails {
+            entry,
+            overview: "Arrakis".into(),
+            genres: vec!["SF".into()],
+            ..RemoteDetails::default()
+        };
+        let value: Value = serde_json::from_str(&remote_details_json(&details, false)).unwrap();
+        assert_eq!(value["overview"], "Arrakis");
+        assert_eq!(value["genres"][0], "SF");
+        assert_eq!(value["runtime"], Value::Null);
+        let value: Value = serde_json::from_str(&remote_error_json(&RemoteError::Busy)).unwrap();
+        assert_eq!(value["error"], "busy");
+    }
+
     use super::*;
     use crate::remote_library::{tests::FakeTransport, HttpResponse};
 

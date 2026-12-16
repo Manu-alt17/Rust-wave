@@ -26,8 +26,9 @@ use crate::{
     orientation::OrientedFrameBuffer,
 };
 
-/// The three tiles fill the content width.
+/// Three tiles fill the content width; without a saved server, two do.
 const TILE_SIZE: Size = Size::new(((CONTENT_WIDTH - 2 * TILE_GAP_X) / 3) as u32, 150);
+const TWO_TILE_SIZE: Size = Size::new(((CONTENT_WIDTH - TILE_GAP_X) / 2) as u32, 150);
 
 pub fn render_upload(
     display: &mut OrientedFrameBuffer<'_>,
@@ -36,8 +37,14 @@ pub fn render_upload(
     let locale = state.regional.locale;
     let preferences = state.display;
     let body = preferences.body_style();
+    let with_server = state.servers_configured;
+    let tile = if with_server {
+        TILE_SIZE
+    } else {
+        TWO_TILE_SIZE
+    };
     let wifi_selected = state.upload_selected == 0;
-    let server_selected = state.upload_selected == UPLOAD_SERVER_ACTION;
+    let server_selected = with_server && state.upload_selected == UPLOAD_SERVER_ACTION;
     // The same test the portal makes when it starts: an address on a Wi-Fi
     // network serves the page there, otherwise the device opens its hotspot.
     let connected = state.network.wifi_state == WifiConnectionState::Connected
@@ -48,7 +55,7 @@ pub fn render_upload(
     draw_icon_tile(
         display,
         Point::new(CONTENT_LEFT, FIRST_ROW_TOP),
-        TILE_SIZE,
+        tile,
         "Wi-Fi",
         TileIcon::Wifi,
         wifi_selected,
@@ -56,36 +63,35 @@ pub fn render_upload(
     )?;
     draw_icon_tile(
         display,
-        Point::new(
-            CONTENT_LEFT + TILE_SIZE.width as i32 + TILE_GAP_X,
-            FIRST_ROW_TOP,
-        ),
-        TILE_SIZE,
+        Point::new(CONTENT_LEFT + tile.width as i32 + TILE_GAP_X, FIRST_ROW_TOP),
+        tile,
         t(locale, "USB cable", "Cavo USB"),
         TileIcon::Laptop,
         !wifi_selected && !server_selected,
         preferences,
     )?;
-    draw_icon_tile(
-        display,
-        Point::new(
-            CONTENT_LEFT + 2 * (TILE_SIZE.width as i32 + TILE_GAP_X),
-            FIRST_ROW_TOP,
-        ),
-        TILE_SIZE,
-        "Server",
-        TileIcon::Import,
-        server_selected,
-        preferences,
-    )?;
+    if with_server {
+        draw_icon_tile(
+            display,
+            Point::new(
+                CONTENT_LEFT + 2 * (tile.width as i32 + TILE_GAP_X),
+                FIRST_ROW_TOP,
+            ),
+            tile,
+            "Server",
+            TileIcon::Import,
+            server_selected,
+            preferences,
+        )?;
+    }
 
     let (title, text) = if server_selected {
         (
             t(locale, "From a home server", "Da un server di casa"),
             t(
                 locale,
-                "Choose a book or an audiobook on Jellyfin or Emby and the reader downloads it onto the card, over Wi-Fi. Servers are added from the Wi-Fi page, Servers tab.",
-                "Scegli un libro o un audiolibro su Jellyfin o Emby e il lettore lo scarica sulla scheda, via Wi-Fi. I server si aggiungono dalla pagina Wi-Fi, scheda Server.",
+                "Browse the covers of your Jellyfin or Emby server and the reader downloads the book or audiobook you choose onto the card, over Wi-Fi. From the Wi-Fi page, \"From a server\" tab, you can also search and download from a phone.",
+                "Sfoglia le copertine del tuo server Jellyfin o Emby e il lettore scarica sulla scheda il libro o l'audiolibro che scegli, via Wi-Fi. Dalla pagina Wi-Fi, scheda \u{00AB}Dal server\u{00BB}, puoi anche cercare e scaricare dal telefono.",
             ),
         )
     } else if !wifi_selected {
@@ -182,6 +188,7 @@ mod tests {
             let mut display = OrientedFrameBuffer::new(&mut frame, Default::default());
             let mut state = AppState::default();
             state.upload_selected = selected;
+            state.servers_configured = selected == 2;
             state.network.wifi_state = wifi_state;
             state.network.ssid = Some("CasaMia".into());
             state.network.ipv4_address = Some("192.168.1.20".into());

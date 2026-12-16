@@ -82,7 +82,7 @@ CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n
 # (a unit test in src/build_info.rs keeps the two equal). The OTA check reads
 # the Cargo one; this one is what ESP-IDF prints at boot.
 CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
-CONFIG_APP_PROJECT_VER="1.6.0-beta.1"
+CONFIG_APP_PROJECT_VER="1.6.0-beta.2"
 
 # Logs: warnings and errors only, from the bootloader on. Every line also goes
 # out on UART0 at 115200 baud, about 87 us of busy wait per character, and at
@@ -112,6 +112,14 @@ CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=y
 CONFIG_LWIP_SNTP_MAX_SERVERS=1
 CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
 
+# TCP receive window: twice lwIP's 5760 bytes, so a download from a home
+# server (Upload > From a server) is not held back by acknowledgements on
+# a LAN. Kept moderate: received segments wait in internal RAM, which the
+# mbedTLS note below shows is the scarce one. The main cause of the slow
+# downloads in 1.6.0-beta.1 was modem sleep, now off while one runs.
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
+
 # HTTPS (OTA release check and download) uses the ESP-IDF certificate bundle.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_DEFAULT_CERTIFICATE_BUNDLE=y
@@ -128,10 +136,11 @@ CONFIG_MBEDTLS_DEFAULT_CERTIFICATE_BUNDLE=y
 # at ~8MB free throughout, so moving these buffers there removes the
 # pressure. Accepted trade-off: mbedTLS internal state (session buffers,
 # cert-parse scratch) then lives on PSRAM, an external/physically-probable
-# bus, instead of on-die SRAM -- acceptable here since the only HTTPS
-# destinations (GitHub releases/firmware) carry no user credentials or
-# secrets. Affects src/ota.rs (both fetch_latest_release and
-# install_update).
+# bus, instead of on-die SRAM. Since 1.6.0 the reader also talks HTTPS to
+# the user's home servers (src/remote_library), with their login: those
+# session buffers sit in PSRAM too. Accepted: the PSRAM is inside the same
+# module, and the alternative starved internal RAM. Affects src/ota.rs
+# (both fetch_latest_release and install_update) and src/remote_library.
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 # Also free the TX/RX SSL buffers as soon as each is no longer needed
 # instead of holding both for the connection's lifetime -- no downside,

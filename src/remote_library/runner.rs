@@ -1,9 +1,11 @@
-//! Carries out what the "From a server" screen asks for: reads the saved
-//! servers, lists libraries and folders, and downloads onto the card.
+//! Carries out what the "From a server" screen and the Wi-Fi page ask for:
+//! reads the saved servers, lists libraries and folders, searches, reads an
+//! item's details and cover, and downloads onto the card.
 //!
-//! The runtime owner in main.rs holds one [`RemoteRunner`] and hands it the
-//! screen's requests together with a [`Transport`] for the server. Tested
-//! on the host with a scripted transport and a temporary card.
+//! The remote service ([`super::service`]) runs one [`RemoteRunner`] per
+//! worker thread and hands it each request together with a [`Transport`]
+//! for the server. Tested on the host with a scripted transport and a
+//! temporary card.
 
 use std::{
     collections::HashSet,
@@ -16,7 +18,7 @@ use super::{
     destination::{free_file_path, free_folder_path, is_on_card, library_folder, safe_name},
     download_files,
     jellyfin::JellyfinSession,
-    model::{EntryKind, RemotePage},
+    model::{EntryKind, RemoteDetails, RemotePage},
     DownloadItem, DownloadProgress, RemoteError, Transport,
 };
 use crate::{
@@ -29,7 +31,17 @@ use crate::{
 pub struct Downloaded {
     pub into: DownloadedInto,
     pub paths: Vec<PathBuf>,
+    /// For a book with a cover on the server: the item's id and cover tag,
+    /// so the caller can store the cover as the book's Library thumbnail.
+    pub book_cover: Option<(String, String)>,
 }
+
+/// Rows of a list with whether each is already on the card.
+pub type RemoteRows = (RemotePage, Vec<RemoteRow>);
+
+/// One login-session save at a time: the browse and download workers each
+/// hold a runner, and both may log in.
+static SESSION_SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct RemoteRunner {
     config_path: PathBuf,
@@ -62,16 +74,16 @@ impl RemoteRunner {
         self.config.servers.get(index)
     }
 
-    /// Read the saved servers and show them. Only the kinds this firmware
-    /// can talk to are listed.
-    pub fn load_servers(&mut self, ui: &mut RemoteUiState, online: bool) {
+    /// Read the saved servers again. Only the kinds this firmware can talk
+    /// to are kept.
+    pub fn reload(&mut self) -> Result<Vec<RemoteServerRow>, RemoteError> {
         match ServersConfig::load_from_path(&self.config_path) {
             Ok(config) => {
                 self.config = config;
                 self.config
                     .servers
                     .retain(|server| server.kind.is_supported());
-                let rows = self
+                Ok(self
                     .config
                     .servers
                     .iter()
@@ -79,13 +91,29 @@ impl RemoteRunner {
                         name: server.name.clone(),
                         kind: server.kind,
                     })
-                    .collect();
-                ui.show_servers(rows, online);
+                    .collect())
             }
             Err(error) => {
                 self.config = ServersConfig::default();
-                ui.show_error(RemoteError::Parse(format!("{error:#}")));
+                Err(RemoteError::Parse(format!("{error:#}")))
             }
+        }
+    }
+
+    /// The position of the server called `name`, after [`Self::reload`].
+    #[must_use]
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.config
+            .servers
+            .iter()
+            .position(|server| server.name == name)
+    }
+
+    /// Read the saved servers and show them.
+    pub fn load_servers(&mut self, ui: &mut RemoteUiState, online: bool) {
+        match self.reload() {
+            Ok(rows) => ui.show_servers(rows, online),
+            Err(error) => ui.show_error(error),
         }
     }
 
@@ -112,6 +140,7 @@ impl RemoteRunner {
             _ => return Err(RemoteError::Parse("server kind not supported yet".into())),
         };
         if changed {
+            let _one_at_a_time = SESSION_SAVE.lock();
             self.save_sessions();
         }
         result
@@ -146,19 +175,93 @@ impl RemoteRunner {
             .collect()
     }
 
+    /// The book libraries of server `index`.
+    pub fn libraries(
+        &mut self,
+        index: usize,
+        transport: &mut dyn Transport,
+    ) -> Result<RemoteRows, RemoteError> {
+        let page = self.with_session(index, transport, |session, transport| {
+            session.libraries(transport)
+        })?;
+        let rows = self.rows(&page);
+        Ok((page, rows))
+    }
+
+    /// One page of folder `id` on server `index`.
+    pub fn folder(
+        &mut self,
+        index: usize,
+        id: &str,
+        start: usize,
+        transport: &mut dyn Transport,
+    ) -> Result<RemoteRows, RemoteError> {
+        let page = self.with_session(index, transport, |session, transport| {
+            session.folder(transport, id, start)
+        })?;
+        let rows = self.rows(&page);
+        Ok((page, rows))
+    }
+
+    /// One page of what matches `query` in library `library` of server
+    /// `index`.
+    pub fn search(
+        &mut self,
+        index: usize,
+        library: &str,
+        query: &str,
+        start: usize,
+        transport: &mut dyn Transport,
+    ) -> Result<RemoteRows, RemoteError> {
+        let page = self.with_session(index, transport, |session, transport| {
+            session.search(transport, library, query, start)
+        })?;
+        let rows = self.rows(&page);
+        Ok((page, rows))
+    }
+
+    /// Item `id`'s details, and whether it is on the card.
+    pub fn details(
+        &mut self,
+        index: usize,
+        id: &str,
+        transport: &mut dyn Transport,
+    ) -> Result<(RemoteDetails, bool), RemoteError> {
+        let details = self.with_session(index, transport, |session, transport| {
+            session.details(transport, id)
+        })?;
+        let on_card = is_on_card(&self.card_root, &details.entry);
+        Ok((details, on_card))
+    }
+
+    /// Item `id`'s cover picture, as the server resized it to fill
+    /// `width` x `height`.
+    pub fn cover(
+        &mut self,
+        index: usize,
+        id: &str,
+        tag: &str,
+        (width, height): (u16, u16),
+        transport: &mut dyn Transport,
+    ) -> Result<Vec<u8>, RemoteError> {
+        let request = self.with_session(index, transport, |session, _| {
+            Ok(session.cover_request(id, tag, width, height))
+        })?;
+        let response = transport.send(&request)?;
+        if response.status != 200 {
+            return Err(RemoteError::from_status(response.status));
+        }
+        Ok(response.body)
+    }
+
     pub fn open_server(
         &mut self,
         ui: &mut RemoteUiState,
         index: usize,
         transport: &mut dyn Transport,
     ) {
-        match self.with_session(index, transport, |session, transport| {
-            session.libraries(transport)
-        }) {
-            Ok(page) => {
-                let rows = self.rows(&page);
-                ui.show_libraries(index, page, rows);
-            }
+        match self.libraries(index, transport) {
+            Ok((page, rows)) => ui.show_libraries(index, page, rows),
             Err(error) => ui.show_error(error),
         }
     }
@@ -173,14 +276,8 @@ impl RemoteRunner {
         let Some(server) = ui.server else {
             return;
         };
-        let folder = id.clone();
-        match self.with_session(server, transport, |session, transport| {
-            session.folder(transport, &folder, 0)
-        }) {
-            Ok(page) => {
-                let rows = self.rows(&page);
-                ui.show_folder(id, title, page, rows);
-            }
+        match self.folder(server, &id, 0, transport) {
+            Ok((page, rows)) => ui.show_folder(id, title, page, rows),
             Err(error) => ui.show_error(error),
         }
     }
@@ -192,13 +289,8 @@ impl RemoteRunner {
         let (Some(id), Some(start)) = (level.id.clone(), level.next_start) else {
             return;
         };
-        match self.with_session(server, transport, |session, transport| {
-            session.folder(transport, &id, start)
-        }) {
-            Ok(page) => {
-                let rows = self.rows(&page);
-                ui.show_more(page, rows);
-            }
+        match self.folder(server, &id, start, transport) {
+            Ok((page, rows)) => ui.show_more(page, rows),
             Err(error) => ui.show_error(error),
         }
     }
@@ -214,6 +306,14 @@ impl RemoteRunner {
         progress: &mut dyn FnMut(DownloadProgress) -> bool,
     ) -> Result<Downloaded, RemoteError> {
         let card_root = self.card_root.clone();
+        let book_cover = match choice {
+            DownloadChoice::Entry(entry)
+                if entry.kind == EntryKind::Book && !entry.cover.is_empty() =>
+            {
+                Some((entry.id.clone(), entry.cover.clone()))
+            }
+            _ => None,
+        };
         let (items, created_folder, into) = match choice {
             DownloadChoice::Entry(entry) => {
                 let dir = library_folder(&card_root, entry.kind);
@@ -263,7 +363,11 @@ impl RemoteRunner {
             free_space,
             progress,
         )?;
-        Ok(Downloaded { into, paths })
+        Ok(Downloaded {
+            into,
+            paths,
+            book_cover,
+        })
     }
 
     /// Whether an entry of the list is on the card, after a download.

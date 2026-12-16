@@ -12,17 +12,23 @@
 //! The check goes through `crt_bundle_attach`, the hook ESP-TLS calls with
 //! the connection's mbedtls configuration: [`pinned_attach`] puts our own
 //! verify callback there, the same way the certificate bundle installs its
-//! own. Nothing in ESP-IDF's configuration changes.
+//! own. Nothing in ESP-IDF's configuration changes. The handshake runs in
+//! the task that makes the request, so what the callback checks is kept per
+//! thread: the browse and download workers can talk to two servers at once.
+//!
+//! A transport keeps its connection open between requests to the same
+//! server (HTTP keep-alive): a page of covers is twenty small requests, and
+//! a TLS handshake each would cost more than the pictures.
 
 use core::{
-    cell::UnsafeCell,
+    cell::{RefCell, UnsafeCell},
     ffi::{c_int, c_void},
     ptr,
 };
 use std::{
     io::Write,
-    sync::{Mutex, Once},
-    time::Duration,
+    sync::Once,
+    time::{Duration, Instant},
 };
 
 use embedded_svc::{
@@ -39,8 +45,9 @@ use super::{HttpMethod, HttpRequest, HttpResponse, RemoteError, Transport};
 
 /// Long enough for a NAS waking its disks.
 const HTTP_TIMEOUT_SECONDS: u64 = 30;
-/// Bytes read from the network per step of a download.
-const DOWNLOAD_CHUNK_BYTES: usize = 8 * 1024;
+/// Bytes read from the network, and written to the card, per step of a
+/// download: large writes keep FAT's bookkeeping per byte low.
+const DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
 /// How an error from before the response starts: only then can it be the
 /// TLS check that refused the server.
 const CONNECT_FAILED: &str = "connect failed: ";
@@ -56,10 +63,14 @@ struct TlsCheck {
     seen: Option<[u8; 32]>,
 }
 
-static TLS_CHECK: Mutex<TlsCheck> = Mutex::new(TlsCheck {
-    pin: None,
-    seen: None,
-});
+std::thread_local! {
+    static TLS_CHECK: RefCell<TlsCheck> = const {
+        RefCell::new(TlsCheck {
+            pin: None,
+            seen: None,
+        })
+    };
+}
 
 /// The empty trust list mbedtls needs to run the verification at all (it
 /// refuses to verify without one); the callback does the real check. The
@@ -99,40 +110,64 @@ unsafe extern "C" fn pinned_verify(
     }
     let der = core::slice::from_raw_parts(raw.p, raw.len);
     let fingerprint = crate::sha256::sha256(der);
-    if let Ok(mut check) = TLS_CHECK.lock() {
+    TLS_CHECK.with_borrow_mut(|check| {
         check.seen = Some(fingerprint);
         if check.pin == Some(fingerprint) {
             *flags = 0;
         } else {
             *flags |= sys::MBEDTLS_X509_BADCERT_NOT_TRUSTED;
         }
-    }
+    });
     0
 }
 
-/// The fingerprint the next connections accept, or `None` to only record
-/// the certificate met. Returns the fingerprint recorded before.
+/// The fingerprint this thread's next connections accept, or `None` to
+/// only record the certificate met.
 fn set_tls_check(pin: Option<[u8; 32]>) {
-    if let Ok(mut check) = TLS_CHECK.lock() {
+    TLS_CHECK.with_borrow_mut(|check| {
         check.pin = pin;
         check.seen = None;
-    }
+    });
 }
 
 fn seen_certificate() -> Option<[u8; 32]> {
-    TLS_CHECK.lock().ok().and_then(|check| check.seen)
+    TLS_CHECK.with_borrow(|check| check.seen)
+}
+
+/// `scheme://host:port` of a URL: what one open connection can serve.
+fn origin(url: &str) -> &str {
+    let after_scheme = url.find("://").map_or(0, |at| at + 3);
+    let end = url[after_scheme..]
+        .find('/')
+        .map_or(url.len(), |at| after_scheme + at);
+    &url[..end]
 }
 
 /// HTTP over ESP-IDF, for one server.
 pub struct EspTransport {
     /// The certificate the user trusted, if the server has a private one.
     pin: Option<[u8; 32]>,
+    /// The connection left open by the last request, and its origin.
+    open: Option<(String, HttpClient<EspHttpConnection>)>,
 }
 
 impl EspTransport {
     #[must_use]
     pub fn new(pin: Option<[u8; 32]>) -> Self {
-        Self { pin }
+        Self { pin, open: None }
+    }
+
+    /// Use `pin` from now on, closing the open connection if it changes.
+    pub fn set_pin(&mut self, pin: Option<[u8; 32]>) {
+        if self.pin != pin {
+            self.pin = pin;
+            self.open = None;
+        }
+    }
+
+    /// Close the connection kept open.
+    pub fn close(&mut self) {
+        self.open = None;
     }
 
     fn connection(&self, url: &str, pinned: bool) -> Result<EspHttpConnection, RemoteError> {
@@ -164,15 +199,39 @@ impl EspTransport {
     /// fails, one more handshake records the certificate it shows, which is
     /// what the Wi-Fi page offers to trust.
     fn with_connection<T>(
-        &self,
+        &mut self,
         request: &HttpRequest,
         exchange: &mut dyn FnMut(&mut HttpClient<EspHttpConnection>) -> Result<T, RemoteError>,
     ) -> Result<T, RemoteError> {
         let https = request.url.starts_with("https://");
         let pinned = https && self.pin.is_some();
+        let here = origin(&request.url).to_string();
+        // The connection left open, if it goes to the same server. A server
+        // may have closed it meanwhile: then the request fails before any
+        // answer, and is sent once more on a new connection.
+        if let Some((open_origin, mut client)) = self.open.take() {
+            if open_origin == here {
+                if pinned {
+                    set_tls_check(self.pin);
+                }
+                match exchange(&mut client) {
+                    Err(RemoteError::Network(error)) if error.starts_with(CONNECT_FAILED) => {}
+                    result => {
+                        if result.is_ok() {
+                            self.open = Some((open_origin, client));
+                        }
+                        return result;
+                    }
+                }
+            }
+        }
         let mut client = HttpClient::wrap(self.connection(&request.url, pinned)?);
         let result = exchange(&mut client);
-        drop(client);
+        if result.is_ok() {
+            self.open = Some((here, client));
+        } else {
+            drop(client);
+        }
         let Err(RemoteError::Network(error)) = result else {
             return result;
         };
@@ -279,6 +338,7 @@ impl Transport for EspTransport {
                 }
                 let mut chunk = vec![0_u8; DOWNLOAD_CHUNK_BYTES];
                 let mut received = 0_u64;
+                let started = Instant::now();
                 loop {
                     let read = io::try_read_full(&mut *response, &mut chunk).map_err(|error| {
                         RemoteError::Network(format!("read failed: {:?}", error.0))
@@ -301,6 +361,11 @@ impl Transport for EspTransport {
                         "connection closed after {received} bytes"
                     )));
                 }
+                let ms = started.elapsed().as_millis().max(1);
+                log::info!(
+                    "rustmix-wave=remote-download bytes={received} ms={ms} kbps={}",
+                    u128::from(received) * 1000 / 1024 / ms
+                );
                 Ok(received)
             })
         })

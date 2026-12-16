@@ -47,7 +47,7 @@ pub const NETWORK_ACTION_COUNT: usize = 4;
 /// (check, install, retry...) and the release channel.
 pub const OTA_ACTION_COUNT: usize = 2;
 /// Ways of copying files offered by the Upload screen: the Wi-Fi portal,
-/// the USB cable and a server.
+/// the USB cable and, once one is saved, a server.
 pub const UPLOAD_ACTION_COUNT: usize = 3;
 /// The Upload tile that opens "From a server".
 pub const UPLOAD_SERVER_ACTION: usize = 2;
@@ -147,6 +147,9 @@ pub struct AppState {
     /// Selected way of copying files on the Upload screen: 0 the Wi-Fi
     /// portal, 1 the USB cable, 2 a server.
     pub upload_selected: usize,
+    /// At least one server is saved: Upload shows its Server tile. Read by
+    /// the runtime owner as Upload opens.
+    pub servers_configured: bool,
     /// Upload > From a server.
     pub remote: RemoteUiState,
     /// Audiobook library, player and saved listening positions.
@@ -251,6 +254,7 @@ impl Default for AppState {
             usb_disk: UsbDiskPhase::Idle,
             usb_disk_request: false,
             upload_selected: 0,
+            servers_configured: false,
             remote: RemoteUiState::default(),
             power_key_menu: PowerKeyMenuUiState::default(),
             power_key_menu_return_route: ScreenRoute::Home,
@@ -642,17 +646,39 @@ impl AppState {
         }
     }
 
+    /// Tiles on the Upload screen: the Server tile only once a server is
+    /// saved.
+    #[must_use]
+    pub fn upload_action_count(&self) -> usize {
+        if self.servers_configured {
+            UPLOAD_ACTION_COUNT
+        } else {
+            UPLOAD_ACTION_COUNT - 1
+        }
+    }
+
+    /// Whether servers are saved, as the runtime owner read it. The
+    /// selection moves off a tile that has gone.
+    pub fn set_servers_configured(&mut self, configured: bool) {
+        self.servers_configured = configured;
+        if self.upload_selected >= self.upload_action_count() {
+            self.upload_selected = 0;
+        }
+    }
+
     fn apply_upload(&mut self, event: ButtonEvent) {
         self.wifi_page_closed_notice = false;
+        let count = self.upload_action_count();
         match event {
             ButtonEvent::Up => {
                 self.upload_selected = self
                     .upload_selected
+                    .min(count - 1)
                     .checked_sub(1)
-                    .unwrap_or(UPLOAD_ACTION_COUNT - 1);
+                    .unwrap_or(count - 1);
             }
             ButtonEvent::Down => {
-                self.upload_selected = (self.upload_selected + 1) % UPLOAD_ACTION_COUNT;
+                self.upload_selected = (self.upload_selected + 1) % count;
             }
             ButtonEvent::Select => {
                 self.note_select_press();
@@ -2651,7 +2677,13 @@ mod tests {
         state.usb_disk = crate::usb_disk::UsbDiskPhase::NoCard;
         state.back();
         assert_eq!(state.active_route(), ScreenRoute::Upload);
-        // The rocker wraps among the three.
+        // Without a saved server there are two tiles.
+        state.apply(ButtonEvent::Down);
+        assert_eq!(state.upload_selected, 0);
+        state.apply(ButtonEvent::Up);
+        assert_eq!(state.upload_selected, 1);
+        // The rocker wraps among the three once a server is saved.
+        state.set_servers_configured(true);
         state.apply(ButtonEvent::Down);
         assert_eq!(state.upload_selected, 2);
         state.apply(ButtonEvent::Down);
