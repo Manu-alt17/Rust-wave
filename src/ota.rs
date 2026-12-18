@@ -1018,6 +1018,8 @@ pub mod espidf {
         };
         let connection = EspHttpConnection::new(&http_config)
             .map_err(|error| format!("HTTP connection init failed: {error}"))?;
+        let _fast = FastDownload::start();
+        let started = std::time::Instant::now();
         let mut client = HttpClient::wrap(connection);
         let headers = [("user-agent", OTA_USER_AGENT)];
         let request = client
@@ -1070,8 +1072,73 @@ pub mod espidf {
         update
             .complete()
             .map_err(|error| format!("failed to finalize update: {error}"))?;
-        info!("rustmix-wave=ota-install status=completed bytes={received_bytes}");
+        let millis = started.elapsed().as_millis().max(1);
+        info!(
+            "rustmix-wave=ota-install status=completed bytes={received_bytes} ms={millis} kbps={}",
+            received_bytes as u128 * 1000 / 1024 / millis
+        );
         Ok(())
+    }
+
+    /// Whether this is the first boot of a freshly installed update, still
+    /// waiting for [`mark_running_slot_valid`]: a reset now returns to the
+    /// previous firmware.
+    #[must_use]
+    pub fn running_slot_pending_verify() -> bool {
+        unsafe {
+            let running = sys::esp_ota_get_running_partition();
+            if running.is_null() {
+                return false;
+            }
+            let mut state: sys::esp_ota_img_states_t = 0;
+            sys::esp_ota_get_state_partition(running, &mut state) == sys::ESP_OK
+                && state == sys::esp_ota_img_states_t_ESP_OTA_IMG_PENDING_VERIFY
+        }
+    }
+
+    /// Wi-Fi out of modem sleep and the CPU at its top clock while an
+    /// update downloads: in modem sleep the radio answers only at each
+    /// wake-up, which held downloads to about 50 KB/s. Undone on drop.
+    struct FastDownload {
+        cpu: sys::esp_pm_lock_handle_t,
+    }
+
+    impl FastDownload {
+        fn start() -> Self {
+            let mut cpu: sys::esp_pm_lock_handle_t = core::ptr::null_mut();
+            unsafe {
+                if sys::esp_pm_lock_create(
+                    sys::esp_pm_lock_type_t_ESP_PM_CPU_FREQ_MAX,
+                    0,
+                    c"rustmix-ota".as_ptr(),
+                    &mut cpu,
+                ) == sys::ESP_OK
+                {
+                    sys::esp_pm_lock_acquire(cpu);
+                } else {
+                    cpu = core::ptr::null_mut();
+                }
+                let status = sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE);
+                if status != sys::ESP_OK {
+                    warn!("rustmix-wave=ota-install wifi-ps=none-failed error-code={status}");
+                }
+            }
+            Self { cpu }
+        }
+    }
+
+    impl Drop for FastDownload {
+        fn drop(&mut self) {
+            unsafe {
+                // The background default (network.rs): the page that turns
+                // modem sleep off cannot be open while an update installs.
+                sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_MAX_MODEM);
+                if !self.cpu.is_null() {
+                    sys::esp_pm_lock_release(self.cpu);
+                    sys::esp_pm_lock_delete(self.cpu);
+                }
+            }
+        }
     }
 
     /// Confirm the currently running app image is good, canceling any

@@ -161,3 +161,17 @@ scripts/validate.sh
 `test-host.sh` resolves the stable native target so `.cargo/config.toml` cannot leak the Xtensa default into host compilation. GitHub Actions runs the same flow on Ubuntu; firmware builds remain a local ESP toolchain operation.
 
 Hardware checks that the host tests cannot make go through bench builds (`RUSTMIX_DEV_BENCH=1`: no standby, full-speed CPU, INFO logs) and the checklist in [`PHYSICAL_SMOKE_TEST.md`](PHYSICAL_SMOKE_TEST.md). Screen previews for visual review: `cargo test --lib export_screen_previews -- --ignored`.
+
+## Xtensa compiler pitfall: stack arguments after stack realignment
+
+LLVM's Xtensa backend miscompiles a function that both realigns the stack
+pointer in its prologue (because a local needs 64-byte alignment, such as
+the cache-padded state of a `std::sync::mpsc` channel built on the stack)
+and receives arguments on the stack (more than the six argument registers,
+the hidden pointer for a large return value included): it reads those
+arguments from the realigned pointer, up to 64 bytes off. On the beta
+branch it made 1.6.0-beta.2 to beta.4 abort at every boot. Keep such
+functions to a few arguments, or pass a struct by reference.
+`scripts/check_stack_realign_args.py` finds the pattern in a build with
+symbols, from the output of Espressif's
+`llvm-objdump -d --mcpu=esp32s3 --no-show-raw-insn`; 1.5.3 has none.

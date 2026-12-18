@@ -33,6 +33,13 @@ static STATE: Mutex<ProfileState> = Mutex::new(ProfileState {
     dropped: 0,
 });
 
+/// Set on a firmware's first boot after an update (see [`trace_to`]):
+/// every entry is also written to the card at once, so a crash before the
+/// new firmware confirms itself leaves the last step it reached behind --
+/// the next boot is the previous firmware's, which knows nothing of this
+/// one's profile.
+static TRACE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
 thread_local! {
     static DEPTH: Cell<u8> = const { Cell::new(0) };
 }
@@ -75,14 +82,76 @@ pub fn is_active() -> bool {
 }
 
 fn push(entry: Entry) {
-    let Ok(mut state) = STATE.lock() else {
+    let traced = tracing().then(|| {
+        let mut line = String::new();
+        format_entry(&entry, &mut line);
+        line
+    });
+    {
+        let Ok(mut state) = STATE.lock() else {
+            return;
+        };
+        if state.entries.len() >= MAX_ENTRIES {
+            state.dropped += 1;
+        } else {
+            state.entries.push(entry);
+        }
+    }
+    if let Some(line) = traced {
+        trace_line(&line);
+    }
+}
+
+fn tracing() -> bool {
+    TRACE.lock().is_ok_and(|trace| trace.is_some())
+}
+
+/// Write one line to the trace file and make it durable: the point is to
+/// survive the crash that may come next.
+fn trace_line(line: &str) {
+    use std::io::Write as _;
+    let Ok(mut trace) = TRACE.lock() else {
         return;
     };
-    if state.entries.len() >= MAX_ENTRIES {
-        state.dropped += 1;
-        return;
+    if let Some(file) = trace.as_mut() {
+        let ok = writeln!(file, "{line}").is_ok() && file.sync_all().is_ok();
+        if !ok {
+            *trace = None;
+        }
     }
-    state.entries.push(entry);
+}
+
+/// Also write every entry to `path` as it is recorded, starting with the
+/// ones recorded so far. Meant for a firmware's trial boot after an update
+/// only: each line costs a write and a sync on the card.
+pub fn trace_to(path: &str, header: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let mut body = String::new();
+    body.push_str(header);
+    body.push('\n');
+    if let Ok(state) = STATE.lock() {
+        for line in sorted_lines(&state.entries) {
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    if let Ok(mut trace) = TRACE.lock() {
+        *trace = Some(file);
+    }
+    Ok(())
+}
+
+/// Stop writing entries to the trace file.
+pub fn stop_trace() {
+    if let Ok(mut trace) = TRACE.lock() {
+        *trace = None;
+    }
 }
 
 /// Record a zero-duration event.
@@ -115,11 +184,19 @@ pub fn span(name: &'static str) -> Span {
         depth.set(current.saturating_add(1));
         current
     });
+    let start_us = now_us();
+    if tracing() {
+        trace_line(&format!(
+            "boot-profile t-ms={:.1} begin depth={depth} {}{name}",
+            start_us as f64 / 1000.0,
+            "  ".repeat(depth.into()),
+        ));
+    }
     Span {
         inner: Some(SpanInner {
             name,
             detail: None,
-            start_us: now_us(),
+            start_us,
             depth,
         }),
     }

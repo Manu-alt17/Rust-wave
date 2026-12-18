@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.3 — Faster updates, crashes written to the card
+
+- Updates download faster: while one downloads, Wi-Fi is out of modem sleep and the CPU at its top clock (in modem sleep the radio answers only at each wake-up, about 50 KB/s). It helps from the next update on: an update is downloaded by the version already installed. The log notes the speed (`ota-install ... kbps=`).
+- A crash writes its message, thread and source location to `System/RESETS.LOG` before the reset; on the serial port alone it was lost without a cable.
+- On the first boot after an update, each boot step is written to `System/OTATRIAL.LOG` as it happens, until the update confirms itself: if it crashes, the reader goes back to the previous version, which could not tell why.
+- `scripts/check_stack_realign_args.py`: checks a build for a bug of the Xtensa compiler, which made 1.6.0-beta.2 to beta.4 crash at every boot (see `docs/ARCHITECTURE.md`). This version has no function affected.
+
 ## v1.5.2 — Standby waits for Back
 
 - Power and Back pressed together put the device in standby and then left it stuck on the sleep screen. Back is GPIO0, a strapping pin of the ESP32-S3: held at the moment the board gets power, it starts the chip's ROM download mode instead of the firmware, and only holding Power for about 6 seconds got out of it. Standby now waits for Back to be released (at most 10 seconds) before cutting the power, and notes in `System/BOOTTIME.LOG` when it had to. Waking the device with Back held still starts download mode: that choice is made by the chip before any firmware runs, so wake it with Power alone.
