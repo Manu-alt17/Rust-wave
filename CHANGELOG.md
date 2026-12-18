@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0-beta.4 — Diagnosing the failed update
+
+- On the device, 1.6.0-beta.2 and beta.3 crash on their first boot after the update, before confirming themselves: the bootloader then goes back to 1.6.0-beta.1, so the update seems not to happen. The crash message goes to the serial port only, and without a cable it is lost. This version is still affected, but leaves the trail on the card:
+  - every panic writes its message, thread and source location to `System/RESETS.LOG` before the reset;
+  - on the first boot after an update, each boot step is written to `System/OTATRIAL.LOG` the moment it happens, with a sign of life every 2 seconds, until the update confirms itself.
+- Updates download faster: while one downloads, Wi-Fi is out of modem sleep and the CPU at its top clock, as for downloads from a server. The log notes the speed (`ota-install ... kbps=`). It helps from the next update on: an update is downloaded by the version already installed.
+
 ## v1.6.0-beta.3 — Standby waits for Back
 
 - From v1.5.2: Power and Back pressed together put the device in standby and then left it stuck on the sleep screen. Back is GPIO0, a strapping pin of the ESP32-S3: held at the moment the board gets power, it starts the chip's ROM download mode instead of the firmware, and only holding Power for about 6 seconds got out of it. Standby now waits for Back to be released (at most 10 seconds) before cutting the power, and notes in `System/BOOTTIME.LOG` when it had to. Waking the device with Back held still starts download mode: that choice is made by the chip before any firmware runs, so wake it with Power alone.

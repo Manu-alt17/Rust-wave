@@ -73,7 +73,7 @@ mod firmware {
         ota::{
             espidf::{
                 install_update_on_main_task, mark_running_slot_valid, poll_latest_release_check,
-                spawn_latest_release_check,
+                running_slot_pending_verify, spawn_latest_release_check,
             },
             InstallProgress, OtaCheckState, OtaUiRequest, ReleaseCheckError, ReleaseInfo,
             UpdateChannel, OTA_AUTO_CHECK_ENABLED, OTA_CHECK_INTERVAL_SECONDS, UPDATE_CONFIG_PATH,
@@ -150,6 +150,33 @@ mod firmware {
     /// what survives to explain it. FAT 8.3 name, same as `BOOTTIME.LOG`.
     pub(crate) const RESET_LOG_PATH: &str = "/sdcard/System/RESETS.LOG";
 
+    /// The steps of an update's first boot, written as they happen.
+    const TRIAL_BOOT_LOG_PATH: &str = "/sdcard/System/OTATRIAL.LOG";
+    /// Write a panic's message and place to [`RESET_LOG_PATH`] before the
+    /// reset: on the serial port alone it is lost with no cable attached.
+    fn install_panic_log() {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let place = info
+                .location()
+                .map(|at| format!("{}:{}", at.file(), at.line()))
+                .unwrap_or_default();
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            append_reset_log(&format!(
+                "rustmix-wave=panic version={FIRMWARE_VERSION} thread={thread} at={place} message={message}"
+            ));
+            previous(info);
+        }));
+    }
     /// Best-effort append of one line to [`RESET_LOG_PATH`].
     pub(crate) fn append_reset_log(line: &str) {
         if let Err(error) = sd_log::append(RESET_LOG_PATH, &format!("{line}\n")) {
@@ -380,6 +407,19 @@ mod firmware {
         let reset_reason_span = boot_profile::span("reset-reason-record");
         record_reset_reason(mounted_sd.is_some());
         reset_reason_span.end();
+        // First boot of an update: a crash before it confirms itself sends
+        // the reader back to the previous firmware, which cannot tell what
+        // went wrong. Leave the trail on the card while it runs.
+        let trial_boot = running_slot_pending_verify();
+        if mounted_sd.is_some() {
+            install_panic_log();
+        }
+        if trial_boot && mounted_sd.is_some() {
+            let header = format!("=== trial-boot version={FIRMWARE_VERSION}");
+            if let Err(error) = boot_profile::trace_to(TRIAL_BOOT_LOG_PATH, &header) {
+                warn!("rustmix-wave=trial-boot status=trace-failed error={error}");
+            }
+        }
         let mut storage_browser = StorageBrowser::new(SD_MOUNT_POINT, mounted_sd.is_some());
         // Held for the whole run, and dropped (unmounting the card) only to
         // hand the card to a PC in "Connect to PC" mode.
@@ -1414,6 +1454,9 @@ mod firmware {
         const PANEL_ANALOG_IDLE_OFF_MS: u32 = 1_500;
         const INPUT_TIMING_LINES_PER_TICK: usize = 6;
         let mut light_sleep_guard = LightSleepGuard::new();
+        // During an update's first boot: a sign of life every couple of
+        // seconds in the trail, so a crash between two steps is placed too.
+        let mut last_trial_mark = Instant::now();
         // Upload > From a server and the Wi-Fi page's "From a server" tab:
         // the workers that talk to home servers.
         let remote_service = RemoteService::start(
@@ -1509,6 +1552,20 @@ mod firmware {
             // association attempt has concluded (connected or given up).
             // Runs once; confirming a slot that is already valid is a
             // harmless no-op in `mark_running_slot_valid`.
+            if trial_boot
+                && !ota_self_test_confirmed
+                && last_trial_mark.elapsed() >= Duration::from_secs(2)
+            {
+                last_trial_mark = Instant::now();
+                boot_profile::mark_with(
+                    "trial-alive",
+                    Some(format!(
+                        "route={} wifi={:?}",
+                        state.active_route().marker(),
+                        state.network.wifi_state
+                    )),
+                );
+            }
             if !ota_self_test_confirmed
                 && (network_config.is_none()
                     || matches!(
@@ -1518,6 +1575,7 @@ mod firmware {
             {
                 mark_running_slot_valid();
                 ota_self_test_confirmed = true;
+                boot_profile::stop_trace();
                 boot_profile::mark_with(
                     "wifi-resolved",
                     Some(format!("{:?}", state.network.wifi_state)),
