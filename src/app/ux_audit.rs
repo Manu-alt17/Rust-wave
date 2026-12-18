@@ -1287,6 +1287,14 @@ fn scenarios() -> Vec<(String, Arrange)> {
         }),
     );
     add(
+        "display-standby-mode-row",
+        Box::new(|state| {
+            state.display.standby = crate::app::display::StandbyMode::LightSleep;
+            state.display_action_selected = 4;
+            state.router.navigate_to(ScreenRoute::Display);
+        }),
+    );
+    add(
         "display-fixed-wallpaper-row",
         Box::new(|state| {
             state.display.sleep_screen = SleepScreenMode::Fixed;

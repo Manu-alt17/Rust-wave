@@ -229,11 +229,74 @@ impl AutoSleep {
     }
 }
 
+/// How the device sleeps in standby. A trial setting (1.6.0-beta.6), to
+/// measure what each mode costs in battery before choosing one:
+///
+/// - [`Self::PowerOff`]: the PMIC cuts every rail; the Power key turns the
+///   board back on (a full boot). Draws almost nothing, but a wake with Back
+///   (GPIO0, a strapping pin) held starts the ROM download mode.
+/// - [`Self::DeepSleep`]: the ESP32-S3's own deep sleep, PMIC on. Only
+///   SELECT wakes it: the Power key reaches the chip on GPIO38, outside the
+///   RTC IO range deep sleep can listen to. Also a full boot.
+/// - [`Self::LightSleep`]: the chip's light sleep, RAM and PSRAM kept. The
+///   Power key wakes it through the PMIC interrupt line (GPIO38) and the
+///   firmware carries on where it was: no boot, so Back cannot start the
+///   download mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StandbyMode {
+    #[default]
+    PowerOff,
+    DeepSleep,
+    LightSleep,
+}
+
+impl StandbyMode {
+    #[must_use]
+    pub const fn label_i18n(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::PowerOff, Locale::English) => "Power off",
+            (Self::PowerOff, Locale::Italian) => "Spegnimento",
+            (Self::DeepSleep, Locale::English) => "Deep sleep",
+            (Self::DeepSleep, Locale::Italian) => "Sonno profondo",
+            (Self::LightSleep, Locale::English) => "Light sleep",
+            (Self::LightSleep, Locale::Italian) => "Sonno leggero",
+        }
+    }
+
+    #[must_use]
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::PowerOff => "power-off",
+            Self::DeepSleep => "deep-sleep",
+            Self::LightSleep => "light-sleep",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::PowerOff => Self::DeepSleep,
+            Self::DeepSleep => Self::LightSleep,
+            Self::LightSleep => Self::PowerOff,
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "power-off" => Ok(Self::PowerOff),
+            "deep-sleep" => Ok(Self::DeepSleep),
+            "light-sleep" => Ok(Self::LightSleep),
+            other => bail!("unsupported standby value {other:?}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DisplayPreferences {
     pub font_size: UiFontSize,
     pub sleep_screen: SleepScreenMode,
     pub auto_sleep: AutoSleep,
+    pub standby: StandbyMode,
 }
 
 impl DisplayPreferences {
@@ -249,6 +312,10 @@ impl DisplayPreferences {
         self.auto_sleep = self.auto_sleep.next();
     }
 
+    pub fn cycle_standby(&mut self) {
+        self.standby = self.standby.next();
+    }
+
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let text = fs::read_to_string(path)
@@ -261,6 +328,7 @@ impl DisplayPreferences {
         let mut saw_size = false;
         let mut saw_sleep_screen = false;
         let mut saw_auto_sleep = false;
+        let mut saw_standby = false;
         for (line_number, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -294,6 +362,13 @@ impl DisplayPreferences {
                     preferences.auto_sleep = AutoSleep::parse(value)?;
                     saw_auto_sleep = true;
                 }
+                "standby" => {
+                    if saw_standby {
+                        bail!("duplicate standby entry");
+                    }
+                    preferences.standby = StandbyMode::parse(value)?;
+                    saw_standby = true;
+                }
                 other => bail!("unsupported display config key {other:?}"),
             }
         }
@@ -309,10 +384,11 @@ impl DisplayPreferences {
     #[must_use]
     pub fn serialized(self) -> String {
         format!(
-            "# RustMix Wave display and standby\nfont_size={}\nsleep_screen={}\nauto_sleep={}\n",
+            "# RustMix Wave display and standby\nfont_size={}\nsleep_screen={}\nauto_sleep={}\nstandby={}\n",
             self.font_size.marker(),
             self.sleep_screen.marker(),
-            self.auto_sleep.marker()
+            self.auto_sleep.marker(),
+            self.standby.marker()
         )
     }
 
@@ -329,7 +405,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{AutoSleep, DisplayPreferences, SleepScreenMode, UiFontSize};
+    use super::{AutoSleep, DisplayPreferences, SleepScreenMode, StandbyMode, UiFontSize};
 
     #[test]
     fn defaults_to_standard() {
@@ -360,6 +436,7 @@ mod tests {
             font_size: UiFontSize::Compact,
             sleep_screen: SleepScreenMode::BookCover,
             auto_sleep: AutoSleep::Never,
+            standby: StandbyMode::LightSleep,
         };
         preferences.save_to_path(&path).unwrap();
         assert_eq!(
@@ -436,5 +513,23 @@ mod tests {
         let example = include_str!("../../examples/sd-card/System/DISPLAY.TXT.example");
         let parsed = DisplayPreferences::parse(example).unwrap();
         assert_eq!(parsed, DisplayPreferences::default());
+    }
+
+    #[test]
+    fn standby_defaults_to_power_off_and_round_trips() {
+        let parsed = DisplayPreferences::parse("font_size=standard\n").unwrap();
+        assert_eq!(parsed.standby, StandbyMode::PowerOff);
+        let mut preferences = DisplayPreferences::default();
+        for expected in [
+            StandbyMode::DeepSleep,
+            StandbyMode::LightSleep,
+            StandbyMode::PowerOff,
+        ] {
+            preferences.cycle_standby();
+            assert_eq!(preferences.standby, expected);
+            let reparsed = DisplayPreferences::parse(&preferences.serialized()).unwrap();
+            assert_eq!(reparsed.standby, expected);
+        }
+        assert!(DisplayPreferences::parse("standby=hibernate\n").is_err());
     }
 }

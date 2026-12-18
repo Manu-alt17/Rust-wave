@@ -1,6 +1,6 @@
 # Rustmix Wave user guide
 
-This guide describes version 1.6.0-beta.5, published on the `beta` branch on top of 1.5.1, the stable release from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
+This guide describes version 1.6.0-beta.6, published on the `beta` branch on top of 1.5.1, the stable release from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
 
 Images named `rendered-*.png` are drawn by the firmware's own renderer and match the panel pixel for pixel; the `*.jpg` photographs predate the merge. See [`screenshots/README.md`](../screenshots/README.md).
 
@@ -194,7 +194,7 @@ A browser of the whole microSD, with a preview of text files, opened from Opzion
 | Aggiorna (Update) | Firmware updates over Wi-Fi, from the stable or the beta channel (never checked automatically) |
 | Audio | Codec state, volume, test chime |
 | Orologio (Clock) | Date, time and time zone (Europe/Rome by default, New York, UTC). The editor goes through time zone, day, month, year, hour and minute; BOOT steps back one field |
-| Schermo (Display) | Interface text size, sleep screen, fixed wallpaper, automatic standby |
+| Schermo (Display) | Interface text size, sleep screen, fixed wallpaper, automatic standby, standby mode |
 | Lingua (Language) | Italiano, English |
 | File (Files) | The microSD browser (section 7) |
 | Info | Firmware version, board and memory state; **Ripristina impostazioni** (Restore settings) |
@@ -210,7 +210,7 @@ Update shows the installed version and the channel. **Stabile** follows the late
 
 While an update downloads, the screen shows a bar with the percentage and the megabytes received, redrawn every 10%.
 
-**Ripristina impostazioni**, on Info, puts the interface text size, the automatic standby, the sleep screen and the update channel back to their first values, after a second SELECT to confirm. The language, the clock, the Wi-Fi networks, the books and the reading preferences are not touched.
+**Ripristina impostazioni**, on Info, puts the interface text size, the automatic standby, the standby mode, the sleep screen and the update channel back to their first values, after a second SELECT to confirm. The language, the clock, the Wi-Fi networks, the books and the reading preferences are not touched.
 
 Update also shows the bootloader the device has (ESP-IDF version and build date). When the firmware is up to date and the newest release with a bootloader (on the channel in use, even if later releases came without one) carries a different bootloader, the screen offers it: SELECT downloads and checks it, writing nothing; a second SELECT writes it, then the device restarts. The write needs the battery at 50% or the USB cable, and takes under a second: do not switch the device off meanwhile, because a bootloader cut halfway can only be fixed by reflashing over USB.
 
@@ -230,6 +230,12 @@ When done, eject the disk on the computer, then press any key on the device, BOO
 - **Automatic standby**: see Settings → Schermo.
 - **Power, long press**: a menu to clear ghosting with a full refresh (the display also runs one by itself every 50 partial refreshes) and to restart the device (**Riavvia**), which saves the reading and listening positions first. There is no separate "power off": standby already cuts the power.
 - Holding Power for about 6 seconds cuts the power in hardware, like on any device with a PMIC.
+- **Modalità standby** (Standby mode), in Settings → Schermo, is a trial in this beta, to measure what each way of sleeping costs in battery:
+  - **Spegnimento** (Power off, the default): the PMIC cuts the power, as above. Uses the least.
+  - **Sonno profondo** (Deep sleep): the chip's own deep sleep, the PMIC stays on. Only the **centre key** wakes it: the Power key reaches the chip on a pin deep sleep cannot listen to. Pressing Power does nothing.
+  - **Sonno leggero** (Light sleep): the chip pauses with everything kept in memory, and **Power** wakes it at once, where it was. Not a restart, so Back cannot start the programming mode below. Uses more than the other two: how much is what the trial measures.
+
+  Every wake after a standby writes a line to `System/STANDBY.LOG`: the mode, how long it slept, and the battery voltage and percentage before and after. To compare, leave the device **unplugged** (on USB the battery charges and the numbers mean nothing) for a night in each mode, and send the file.
 - Wake the device with **Power alone**. Back is also the chip's "programming" key: held while the power comes back, the chip waits for a firmware over the cable instead of starting, and the screen stays on the sleep image. If that happens, hold Power for about 6 seconds, then press it again. Standby itself waits for Back to be released before cutting the power, so pressing the two keys together to enter standby is safe.
 
 ## 11. Screenshot index

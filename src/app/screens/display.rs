@@ -80,6 +80,15 @@ pub fn render_display(
                 "Dopo quanto tempo senza premere tasti il dispositivo va in standby da solo.",
             ),
         ),
+        (
+            t(locale, "Standby mode", "Modalità standby"),
+            preferences.standby.label_i18n(locale),
+            t(
+                locale,
+                "Trial. Power off: uses the least, wakes with Power. Deep sleep: wakes only with the centre key. Light sleep: wakes with Power at once, uses more. Leave it unplugged overnight to compare.",
+                "Prova. Spegnimento: consuma meno, si accende con Power. Sonno profondo: si sveglia solo col tasto centrale. Sonno leggero: si sveglia subito con Power, consuma di più. Lascialo scollegato una notte per confrontarle.",
+            ),
+        ),
     ];
     for (index, (label, value, _)) in rows.iter().enumerate() {
         draw_list_row(

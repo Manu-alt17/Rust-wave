@@ -35,7 +35,7 @@ use super::{
 /// Number of selectable rows in the playback overview screen.
 pub const AUDIO_ACTION_COUNT: usize = 6;
 /// Number of selectable rows in the Display settings screen.
-pub const DISPLAY_ACTION_COUNT: usize = 4;
+pub const DISPLAY_ACTION_COUNT: usize = 5;
 /// The Display row that opens the fixed-wallpaper chooser.
 pub const DISPLAY_FIXED_WALLPAPER_ROW: usize = 2;
 /// Set date & time or open RTC details rows on the Clock overview screen.
@@ -1423,7 +1423,8 @@ impl AppState {
                         self.sleep_picker.open();
                         self.router.navigate_to(ScreenRoute::SleepPicker);
                     }
-                    _ => self.display.cycle_auto_sleep(),
+                    3 => self.display.cycle_auto_sleep(),
+                    _ => self.display.cycle_standby(),
                 }
             }
         }
@@ -2215,6 +2216,9 @@ mod tests {
         state.apply(ButtonEvent::Down);
         state.apply(ButtonEvent::Select);
         assert_ne!(state.display.auto_sleep, original.auto_sleep);
+        state.apply(ButtonEvent::Down);
+        state.apply(ButtonEvent::Select);
+        assert_ne!(state.display.standby, original.standby);
         state.apply(ButtonEvent::Down);
         assert_eq!(state.display_action_selected, 0);
         assert_eq!(state.active_route(), ScreenRoute::Display);

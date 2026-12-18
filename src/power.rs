@@ -27,7 +27,9 @@ const LDO_VOL2_CTRL: u8 = 0x94;
 const ALDO2_VOL_CTRL: u8 = 0x93;
 const BAT_PERCENT_DATA: u8 = 0xA4;
 const INTEN2: u8 = 0x41;
+const INTSTS1: u8 = 0x48;
 const INTSTS2: u8 = 0x49;
+const INTSTS3: u8 = 0x4A;
 /// `STATUS2` bits `[2:0]`: charger state machine. 0-2 are the active
 /// constant-current phases (trickle/pre-charge/constant-current), 3 is
 /// constant-voltage (still actively charging), 4 is charge-done (full while
@@ -405,6 +407,22 @@ where
         let marker = self.read_register(DATA_BUFFER1)?;
         self.write_register(DATA_BUFFER1, 0x00)?;
         Ok(marker == PMIC_SHUTDOWN_MARKER)
+    }
+
+    /// Clear every latched PMIC interrupt except the Power-key ones, so the
+    /// IRQ line (GPIO38, low while any enabled status bit is set) is high
+    /// before light sleep starts listening to it. Returns whether a
+    /// Power-key event is still latched: then the caller should not sleep,
+    /// and let the power-key poll take it.
+    pub fn clear_irqs_except_power_key(&mut self) -> Result<bool> {
+        self.write_register(INTSTS1, 0xFF)?;
+        self.write_register(INTSTS3, 0xFF)?;
+        let status2 = self.read_register(INTSTS2)?;
+        let others = status2 & !POWER_KEY_EVENT_MASK;
+        if others != 0 {
+            self.write_register(INTSTS2, others)?;
+        }
+        Ok(status2 & POWER_KEY_EVENT_MASK != 0)
     }
 
     /// Disarm the PMIC watchdog: see [`CHARGE_GAUGE_WDT_CTRL`].

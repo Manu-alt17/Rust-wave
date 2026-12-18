@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## v1.6.0-beta.6 — Standby modes on trial
 
+- **Settings → Schermo → Modalità standby**, to measure what each way of sleeping costs before choosing one: **Spegnimento** (the PMIC cuts the power, as before, and the default), **Sonno profondo** (the chip's deep sleep; only the centre key wakes it, because the Power key reaches the chip on GPIO38, outside the pins deep sleep can listen to) and **Sonno leggero** (the chip's light sleep, woken by the Power key through the PMIC interrupt line on GPIO38). Light sleep is not a restart: the device carries on where it was, and Back held at the wake cannot start the ROM download mode.
+- Every wake after a standby writes `rustmix-wave=standby-drain` to the boot log and to `System/STANDBY.LOG`: mode, seconds asleep, battery millivolts and percentage before and after; for light sleep also the time actually asleep and how many times the chip woke, from the PMIC interrupt line (`irq-wakes`) and from a 30-second safety timer (`timer-wakes`). The timer lets a Power-key press be seen, up to 30 s late, should the interrupt line not wake the chip; a wake that is not the Power key goes back to sleep.
 - Standby no longer arms the PMIC watchdog before powering off. It was meant to switch off a wake stuck in ROM download mode (Back held while Power wakes the board), and it never fired: the boot logs of 1.6.0-beta.4 and beta.5 show the configuration kept (`wdt-ctrl=0x34`, 16 s, all off) but the enable bit cleared (`wdt-enable=0x0A`), on normal wakes and on a stuck one alike. The PMIC clears it when it powers the board off. Every boot still clears it. The boot diagnostic that showed this is gone too.
 
 ## v1.6.0-beta.5 — The update installs again
