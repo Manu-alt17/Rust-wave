@@ -134,7 +134,7 @@ Without a saved network the same screen opens a hotspot (`Configuration::Mixed`,
 - `jellyfin.rs`: the Jellyfin/Emby API behind a `Transport` trait (login, libraries, folders, tracks, download requests), with one retry after a 401 on an expired session;
 - `mod.rs`: `download_files`, which writes every file to `<name>.part` first, checks the free space, and on any failure or cancel removes what it wrote; `destination.rs`, the names on the card (`name (2).ext`, never overwriting);
 - `runner.rs`: the operations on a server (servers, libraries, folders, search, details, cover, download) and the saved sessions; `portal.rs`, the JSON of the Wi-Fi page's Servers and From a server tabs (never a secret);
-- `service.rs`: `RemoteService`, two PSRAM-stack workers shared by the device and the Wi-Fi page. `remote-browse` answers lists, search, details and covers in order, keeping one keep-alive connection per server; `remote-download` runs one download at a time, publishes `DownloadStatus` (phase, file, bytes, KB/s) and stops at `cancel_download`. After an EPUB it stores the server's cover as the Library thumbnail (`CoverCache::store_thumbnail_from_image`);
+- `service.rs`: `RemoteService`, started from one `ServiceSetup` reference (see below), two PSRAM-stack workers shared by the device and the Wi-Fi page. `remote-browse` answers lists, search, details and covers in order, keeping one keep-alive connection per server; `remote-download` runs one download at a time, publishes `DownloadStatus` (phase, file, bytes, KB/s) and stops at `cancel_download`. After an EPUB it stores the server's cover as the Library thumbnail (`CoverCache::store_thumbnail_from_image`);
 - `espidf.rs`: `EspTransport` over `EspHttpConnection`, reusing its connection for the same server. The certificate pin is per thread, since the two workers may talk to different servers at once. Public certificates go through the CA bundle; a trusted one is pinned by our own `crt_bundle_attach` callback, which accepts only the certificate whose SHA-256 is saved. A failed handshake is probed once more to read the fingerprint the page offers to trust.
 
 The screen state is `app::remote::RemoteUiState`. The main loop sends its requests to the service and polls the answer each turn, so the screen never blocks; covers are asked one at a time for the cells on screen and kept in a small LRU. While the server is in use `RemotePowerGuard` (main.rs) turns Wi-Fi modem sleep off and, during a download, holds the CPU at its top clock: with modem sleep the radio answered only on its wake-ups and downloads stayed near 50 KB/s. The Wi-Fi page's `/api/remote/*` handlers call the same service (`service::installed()`) and only wait for its answer. The page's Test still runs on the main task, through `WifiTransferServer::take_pending_server_test`.
@@ -174,3 +174,17 @@ scripts/validate.sh
 `test-host.sh` resolves the stable native target so `.cargo/config.toml` cannot leak the Xtensa default into host compilation. GitHub Actions runs the same flow on Ubuntu; firmware builds remain a local ESP toolchain operation.
 
 Hardware checks that the host tests cannot make go through bench builds (`RUSTMIX_DEV_BENCH=1`: no standby, full-speed CPU, INFO logs) and the checklist in [`PHYSICAL_SMOKE_TEST.md`](PHYSICAL_SMOKE_TEST.md). Screen previews for visual review: `cargo test --lib export_screen_previews -- --ignored`.
+
+## Xtensa compiler pitfall: stack arguments after stack realignment
+
+LLVM's Xtensa backend miscompiles a function that both realigns the stack
+pointer in its prologue (because a local needs 64-byte alignment, such as
+the cache-padded state of a `std::sync::mpsc` channel built on the stack)
+and receives arguments on the stack (more than the six argument registers,
+the hidden pointer for a large return value included): it reads those
+arguments from the realigned pointer, up to 64 bytes off. 1.6.0-beta.2 to
+beta.4 aborted at every boot because `RemoteService::start` had four
+`&str`/`&Path` arguments; it now takes one `&ServiceSetup`. Keep such
+functions to a few arguments, or pass a struct by reference.
+`scripts/check_stack_realign_args.py` finds the pattern in a build, from
+the output of Espressif's `llvm-objdump -d --mcpu=esp32s3 --no-show-raw-insn`.

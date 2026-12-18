@@ -179,9 +179,35 @@ fn lock(status: &Mutex<DownloadStatus>) -> MutexGuard<'_, DownloadStatus> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What [`RemoteService::start`] needs, in one argument.
+///
+/// Not four: with the hidden pointer for the returned value, four `&str`
+/// and `&Path` arguments overflow the six argument registers of the Xtensa
+/// ABI, and the last ones travel on the stack. `start` builds the channels'
+/// 64-byte-aligned state on its own stack, so LLVM's Xtensa backend
+/// realigns the stack pointer in the prologue -- and then reads the stack
+/// arguments relative to the *realigned* pointer, up to 64 bytes off. On
+/// the device `device_id` came back with a length of 0xA5A5A5A5 (FreeRTOS's
+/// stack fill) and every boot of 1.6.0-beta.2 to beta.4 aborted on a
+/// 2.7 GB allocation. A single reference stays in a register.
+/// `scripts/check_stack_realign_args.py` looks for the pattern in a build.
+#[derive(Clone, Copy)]
+pub struct ServiceSetup<'a> {
+    pub config_path: &'a Path,
+    pub card_root: &'a Path,
+    pub device_id: &'a str,
+    pub version: &'a str,
+}
+
 impl RemoteService {
     /// Start both workers.
-    pub fn start(config_path: &Path, card_root: &Path, device_id: &str, version: &str) -> Self {
+    pub fn start(setup: &ServiceSetup<'_>) -> Self {
+        let ServiceSetup {
+            config_path,
+            card_root,
+            device_id,
+            version,
+        } = *setup;
         let (browse, browse_jobs) = mpsc::channel::<BrowseJob>();
         let (download, download_jobs) = mpsc::channel::<DownloadJob>();
         let status = Arc::new(Mutex::new(DownloadStatus::default()));

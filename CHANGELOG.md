@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.0-beta.5 — The update installs again
+
+- **Fixed: 1.6.0-beta.2, beta.3 and beta.4 crashed at every boot**, so after an update the device went back to 1.6.0-beta.1 by itself and the update seemed never to happen. Found with the serial log: the start of the home-server service asked for a 2.7 GB allocation. The cause is a bug in the Xtensa compiler: a function that realigns its stack (here because of a channel's 64-byte-aligned state) reads its arguments passed on the stack from the wrong place, and the device id arrived with a garbage length. The service now takes its settings as a single argument, which travels in a register. `scripts/check_stack_realign_args.py` checks a build for any other function with the same pattern: none.
+- The diagnostics of beta.4 stay: a panic writes its message and place to `System/RESETS.LOG`, and an update's first boot writes its steps to `System/OTATRIAL.LOG` until it confirms itself.
+- Updates download faster from this version on (Wi-Fi out of modem sleep while downloading). Installing this one is still slow: it is downloaded by the version already on the device.
+
 ## v1.6.0-beta.4 — Diagnosing the failed update
 
 - On the device, 1.6.0-beta.2 and beta.3 crash on their first boot after the update, before confirming themselves: the bootloader then goes back to 1.6.0-beta.1, so the update seems not to happen. The crash message goes to the serial port only, and without a cable it is lost. This version is still affected, but leaves the trail on the card:

@@ -1459,11 +1459,14 @@ mod firmware {
         let mut last_trial_mark = Instant::now();
         // Upload > From a server and the Wi-Fi page's "From a server" tab:
         // the workers that talk to home servers.
+        let remote_device_id = device_id();
         let remote_service = RemoteService::start(
-            std::path::Path::new(SERVERS_CONFIG_PATH),
-            std::path::Path::new(SD_MOUNT_POINT),
-            &device_id(),
-            FIRMWARE_VERSION,
+            &waveshare_epd397_rust_app::remote_library::service::ServiceSetup {
+                config_path: std::path::Path::new(SERVERS_CONFIG_PATH),
+                card_root: std::path::Path::new(SD_MOUNT_POINT),
+                device_id: &remote_device_id,
+                version: FIRMWARE_VERSION,
+            },
         );
         waveshare_epd397_rust_app::remote_library::service::install(remote_service.clone());
         // The screen's request waiting on the browse worker, if any.
