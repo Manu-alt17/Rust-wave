@@ -474,26 +474,8 @@ mod firmware {
                 false
             }
         };
-        // Diagnostic: whether the watchdog armed before the last power-off
-        // is still enabled now. If the PMIC clears it while off, the guard
-        // below can never fire in download mode.
-        let watchdog_at_boot = match panel_power.read_watchdog_registers() {
-            Ok((enable, control)) => {
-                let line = format!(
-                    "wdt-enable=0x{enable:02X} wdt-ctrl=0x{control:02X} armed={}",
-                    enable & 1 == 1
-                );
-                info!("rustmix-wave=pmic-wake-watchdog status=read {line}");
-                line
-            }
-            Err(error) => {
-                warn!("rustmix-wave=pmic-wake-watchdog status=read-failed error={error:#}");
-                "wdt=read-failed".to_string()
-            }
-        };
-        // The sleep path arms the PMIC watchdog before powering off, so a
-        // wake that ends up in ROM download mode (Back/GPIO0 held) powers
-        // itself off instead of hanging. Firmware is running, so disarm it.
+        // Older firmware armed the PMIC watchdog before standby (see
+        // `power::CHARGE_GAUGE_WDT_CTRL`): make sure it is off.
         if let Err(error) = panel_power.disarm_wake_watchdog() {
             warn!("rustmix-wave=pmic-wake-watchdog status=disarm-failed error={error:#}");
         }
@@ -520,7 +502,7 @@ mod firmware {
                 boot_profile::mark_with(
                     "pmic-power-source",
                     Some(format!(
-                        "pwron=0x{pwron:02X} pwroff=0x{pwroff:02X} shutdown-marker={pmic_shutdown_marker} previous-stage={previous_stage} {watchdog_at_boot}"
+                        "pwron=0x{pwron:02X} pwroff=0x{pwroff:02X} shutdown-marker={pmic_shutdown_marker} previous-stage={previous_stage}"
                     )),
                 );
                 Some(pwron)
@@ -4293,13 +4275,6 @@ mod firmware {
         let pmic_shutdown_attempted = match misc_power.write_shutdown_marker() {
             Ok(()) => {
                 let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::PowerOffIssued);
-                let watchdog_armed = match misc_power.arm_wake_watchdog() {
-                    Ok(()) => true,
-                    Err(error) => {
-                        warn!("rustmix-wave=pmic-wake-watchdog status=arm-failed error={error:#}");
-                        false
-                    }
-                };
                 // `power_off()` does not return on real hardware: the rails
                 // collapse before this call site can observe anything.
                 // Should it somehow return `Ok(())` (the I2C ACK landing a
@@ -4316,17 +4291,9 @@ mod firmware {
                         "returned-unexpectedly".to_string()
                     }
                 };
-                // With the watchdog armed the PMIC still cuts power 16 s
-                // into the fallback, and from then on the Power key wakes
-                // the board (the shutdown marker is already written);
-                // before that, and without the watchdog, only SELECT does.
-                let wake = if watchdog_armed {
-                    "select-then-power-key-after-16s"
-                } else {
-                    "select-only"
-                };
+                // Only SELECT wakes the deep-sleep fallback.
                 append_boot_timing_log(&format!(
-                    "rustmix-wave=pmic-power-off status={outcome} fallback=mcu-deep-sleep wake={wake}"
+                    "rustmix-wave=pmic-power-off status={outcome} fallback=mcu-deep-sleep wake=select-only"
                 ));
                 true
             }
@@ -4353,9 +4320,6 @@ mod firmware {
         // no way to wake it.
         if let Err(error) = mcu_deep_sleep::espidf::enter() {
             warn!("rustmix-wave=mcu-deep-sleep status=fallback-software-only error={error:#}");
-            // The event loop keeps running: don't let the PMIC watchdog armed
-            // above cut power 16 s from now.
-            let _ = misc_power.disarm_wake_watchdog();
             append_boot_timing_log(&format!(
                 "rustmix-wave=mcu-deep-sleep status=fallback-software-only error={error:#}"
             ));

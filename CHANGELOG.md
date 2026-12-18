@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Standby no longer arms the PMIC watchdog before powering off. It was meant to switch off a wake stuck in ROM download mode (Back held while Power wakes the board), and it never fired: the boot logs of 1.6.0-beta.4 and beta.5 show the configuration kept (`wdt-ctrl=0x34`, 16 s, all off) but the enable bit cleared (`wdt-enable=0x0A`), on normal wakes and on a stuck one alike. The PMIC clears it when it powers the board off. Every boot still clears it. The boot diagnostic that showed this is gone too.
+
 ## v1.6.0-beta.5 — The update installs again
 
 - **Fixed: 1.6.0-beta.2, beta.3 and beta.4 crashed at every boot**, so after an update the device went back to 1.6.0-beta.1 by itself and the update seemed never to happen. Found with the serial log: the start of the home-server service asked for a 2.7 GB allocation. The cause is a bug in the Xtensa compiler: a function that realigns its stack (here because of a channel's 64-byte-aligned state) reads its arguments passed on the stack from the wrong place, and the device id arrived with a garbage length. The service now takes its settings as a single argument, which travels in a register. `scripts/check_stack_realign_args.py` checks a build for any other function with the same pattern: none.

@@ -90,30 +90,22 @@ pub enum LifecycleStage {
     DeepSleepFallback = 0x23,
 }
 
-/// AXP2101 watchdog, register layout per XPowersLib (`enableWatchdog`,
-/// `setWatchdogConfig`, `setWatchdogTimeout`, `clrWatchdog`):
-/// `CHARGE_GAUGE_WDT_CTRL` bit 0 enables it; `WDT_CTRL` bits 0-2 select the
-/// timeout (1s << n), bits 4-5 the expiry action, bit 3 clears the counter.
+/// AXP2101 watchdog: `CHARGE_GAUGE_WDT_CTRL` bit 0 enables it (register
+/// layout per XPowersLib, `enableWatchdog`).
 ///
-/// Used as a guard against the GPIO0/BOOT strapping trap: the Back key is
-/// GPIO0, so holding it while the Power key wakes the board makes the
-/// ESP32-S3 ROM enter download mode instead of running this firmware. The
-/// PMIC is on but nothing ever runs, so the Power key does nothing. The sleep
-/// path arms the watchdog just before the soft power-off and every boot
-/// disarms it within a few hundred ms; if the firmware never gets there
-/// (download mode, or any early-boot hang) the PMIC cuts all rails itself
-/// after the timeout and the next Power-key press boots normally.
+/// Until 1.6.0-beta.5 the sleep path armed it (16 s, all rails off) right
+/// before the soft power-off, as a guard against the GPIO0/BOOT strapping
+/// trap: Back is GPIO0, and held while Power wakes the board it sends the
+/// ESP32-S3 into ROM download mode, where nothing runs. The guard never
+/// fired. Boot logs on the device (beta.4 and beta.5, normal wakes and a
+/// wake stuck in download mode alike) read `WDT_CTRL` = 0x34 -- the 16 s,
+/// all-off configuration, kept -- and this enable bit at 0: the PMIC
+/// clears it when it powers the board off, so after the wake the watchdog
+/// is not running. Nothing arms it any more; every boot still clears the
+/// bit, in case an older firmware left it set before a fallback that kept
+/// the PMIC on.
 const CHARGE_GAUGE_WDT_CTRL: u8 = 0x18;
 const WDT_ENABLE_BIT: u8 = 1 << 0;
-const WDT_CTRL: u8 = 0x19;
-const WDT_TIMEOUT_MASK: u8 = 0b0000_0111;
-const WDT_CLEAR_BIT: u8 = 1 << 3;
-const WDT_ACTION_MASK: u8 = 0b0011_0000;
-/// `XPOWERS_AXP2101_WDT_TIMEOUT_16S`.
-const WDT_TIMEOUT_16S: u8 = 4;
-/// `XPOWERS_AXP2101_WDT_IRQ_AND_RSET_ALL_OFF`: turn off every DCDC/LDO and
-/// pull PWROK low -- the most predictable outcome (the board is simply off).
-const WDT_ACTION_ALL_OFF: u8 = 3 << 4;
 
 /// Human-readable name for a raw [`DATA_BUFFER2`] byte, for boot logging.
 #[must_use]
@@ -415,33 +407,7 @@ where
         Ok(marker == PMIC_SHUTDOWN_MARKER)
     }
 
-    /// Arm the PMIC watchdog (16 s, all rails off on expiry) right before
-    /// [`power_off`](Self::power_off). See [`CHARGE_GAUGE_WDT_CTRL`] for why.
-    pub fn arm_wake_watchdog(&mut self) -> Result<()> {
-        let ctrl = self.read_register(WDT_CTRL)?;
-        let ctrl = (ctrl & !(WDT_TIMEOUT_MASK | WDT_ACTION_MASK))
-            | WDT_TIMEOUT_16S
-            | WDT_ACTION_ALL_OFF
-            | WDT_CLEAR_BIT;
-        self.write_register(WDT_CTRL, ctrl)?;
-        self.update_bits(CHARGE_GAUGE_WDT_CTRL, WDT_ENABLE_BIT, true)
-    }
-
-    /// Raw `(CHARGE_GAUGE_WDT_CTRL, WDT_CTRL)` bytes, for boot logging only:
-    /// read before [`disarm_wake_watchdog`](Self::disarm_wake_watchdog),
-    /// they say whether the watchdog armed before the last power-off is
-    /// still enabled (bit 0 of the first) and configured (16 s, all off:
-    /// `0x34` in the low six bits of the second) after the PMIC powered the
-    /// board on again. The guard only helps if it survives.
-    pub fn read_watchdog_registers(&mut self) -> Result<(u8, u8)> {
-        Ok((
-            self.read_register(CHARGE_GAUGE_WDT_CTRL)?,
-            self.read_register(WDT_CTRL)?,
-        ))
-    }
-
-    /// Disarm the PMIC watchdog. Called on every boot as early as possible
-    /// and whenever the firmware stays running after arming it.
+    /// Disarm the PMIC watchdog: see [`CHARGE_GAUGE_WDT_CTRL`].
     pub fn disarm_wake_watchdog(&mut self) -> Result<()> {
         self.update_bits(CHARGE_GAUGE_WDT_CTRL, WDT_ENABLE_BIT, false)
     }

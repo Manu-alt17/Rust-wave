@@ -49,8 +49,11 @@ Boot marker     One PMIC scratch register (DATA_BUFFER1, 0x04) is written
                 so a Power-key wake from PMIC power-off can be told apart
                 from an ordinary power-on/reset even though the ESP32-S3's
                 own wakeup-cause register cannot see the difference
-Wake watchdog   Armed (16 s, all rails off) right before the power-off, and
-                disarmed on every boot
+Wake watchdog   None. Until 1.6.0-beta.5 the PMIC watchdog was armed before
+                the power-off, to switch off a wake stuck in ROM download
+                mode (Back/GPIO0 held). It never fired: the PMIC clears its
+                enable bit when it powers the board off. Every boot still
+                clears it
 State on wake   Full reboot, RAM lost, classified as
                 `BootCause::PmicPowerKeyOn`; Reader auto-resume and route
                 restore behave as after a deep-sleep wake
@@ -59,9 +62,11 @@ Fallback        If the marker cannot be written, or the power-off call
                 deep sleep below
 ```
 
-If the power-off returns after the marker was written, the watchdog is already armed: the MCU sleeps, and 16 s later the PMIC cuts power anyway. From then on the Power key turns the board on and the boot finds the marker, as after a normal standby; before that, only SELECT wakes it. Without the marker (the write failed) no watchdog is armed and SELECT is the only way back. The line written to `BOOTTIME.LOG` at standby records which case it was.
+If the power-off returns, the MCU goes into deep sleep and only SELECT wakes it. The line written to `BOOTTIME.LOG` at standby records it.
 
-See `src/power.rs` (`Axp2101::power_off`, `write_shutdown_marker`, `take_shutdown_marker`, `arm_wake_watchdog`).
+A wake with Back (GPIO0) held starts the ESP32-S3's ROM download mode: the chip samples its strapping pins when the PMIC gives it power, before any firmware runs, and nothing on this board can interrupt that. Holding Power for about 6 s makes the PMIC cut power; the next press boots normally. Standby waits for Back to be released before powering off (`wait_for_back_release` in `src/main.rs`), so the hand position of Power+Back pressed together to enter standby cannot cause it.
+
+See `src/power.rs` (`Axp2101::power_off`, `write_shutdown_marker`, `take_shutdown_marker`).
 
 ## MCU deep sleep (fallback)
 
@@ -70,7 +75,7 @@ Wakeup source   ext1 on GPIO5 (SELECT), active low
 State on wake   Full reboot, not a resume: RAM is lost, the app restarts and
                 restores the retained route
 Fallback        If arming the GPIO5 wakeup source fails, the board stays in
-                a software-only sleep loop (and disarms the PMIC watchdog)
+                a software-only sleep loop
                 instead of a real deep sleep with no way to wake it
 ```
 

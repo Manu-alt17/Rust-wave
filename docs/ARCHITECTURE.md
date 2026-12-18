@@ -41,7 +41,7 @@ ESP-IDF event loop and native hardware ownership
 | Chip | Use |
 | --- | --- |
 | PCF85063 RTC | Local date and time, reading statistics when no network time is available |
-| AXP2101 PMIC | Battery and charge state, Power-key interrupts, panel rail, power-off with a shutdown marker, wake watchdog |
+| AXP2101 PMIC | Battery and charge state, Power-key interrupts, panel rail, power-off with a shutdown marker |
 | ES8311 codec | Audiobook playback, audio diagnostics (owned by the audio engine, see below) |
 | SHTC3, QMI8658 | Put to sleep at boot and not used: the environment and motion features were removed |
 
@@ -69,7 +69,7 @@ Power long press  -> display maintenance menu (src/power_key_menu.rs)
 Power press while off -> boot, restoring the route in use
 ```
 
-Standby draws the sleep screen (`src/sleep_images.rs` for the BMPs in `Wallpapers`, `src/sleep_cover.rs` for the current book's cover, `src/sleep_tutorial.rs` for the steps to add a wallpaper when the card has none), saves state, writes a shutdown marker to the PMIC and powers the board off. Should the power-off not happen, a PMIC watchdog armed just before it cuts power 16 s later, and meanwhile the MCU is in deep sleep; either way the next boot finds the marker and resumes. Automatic standby follows the idle time in the Display settings; it is held off while an audiobook plays or the microSD is connected to a PC.
+Standby draws the sleep screen (`src/sleep_images.rs` for the BMPs in `Wallpapers`, `src/sleep_cover.rs` for the current book's cover, `src/sleep_tutorial.rs` for the steps to add a wallpaper when the card has none), saves state, writes a shutdown marker to the PMIC and powers the board off. Should the power-off not happen, the MCU goes into deep sleep and SELECT wakes it; either way the next boot finds the marker and resumes. Automatic standby follows the idle time in the Display settings; it is held off while an audiobook plays or the microSD is connected to a PC.
 
 So every wake is a full boot, kept short: no PSRAM self-test, no check of the app image by the bootloader at power-on (see `sdkconfig.defaults`), warnings-only logs. Volume, positions and preferences are on the card and read back at boot.
 
