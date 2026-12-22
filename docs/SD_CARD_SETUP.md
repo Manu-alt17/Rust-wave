@@ -22,6 +22,7 @@ Use a FAT-formatted microSD (FAT32 for cards up to 32 GB; exFAT is not supported
   AUDIOPOS.TXT    audiobook positions
   VOLUME.TXT      audio volume (volume=0-100)
   UPDATE.TXT      update channel (channel=stable or beta)
+  UPDFOUND.TXT    update found and not installed yet
   SLEEPIDX.TXT  SLEEPAT.TXT
   SETUP.TXT       first-start pages: page=N while under way, done=1 after
   BOOTTIME.LOG  RESETS.LOG   diagnostics, moved to .OLD at 64 KB
@@ -119,9 +120,10 @@ locale=it
 font_size=compact|standard|large
 sleep_screen=sequential|random|fixed|book-cover
 auto_sleep=5|10|15|30|60|never
+standby=power-off|mixed|light-sleep|deep-sleep
 ```
 
-`font_size` is the interface text, not the books'. `sleep_screen` picks what stays on the glass in standby: the images in `SLEEP` in name order (default), at random, always the same one (`fixed`: the image named in `SLEEPIDX.TXT`, which is the last one shown or the one chosen in Settings or on the Wi-Fi page), or the cover of the book being read. Firmware older than this value does not know `fixed` and starts with the default display settings. `auto_sleep` is the idle time in minutes before standby (10 by default).
+`font_size` is the interface text, not the books'. `sleep_screen` picks what stays on the glass in standby: the images in `SLEEP` in name order (default), at random, always the same one (`fixed`: the image named in `SLEEPIDX.TXT`, which is the last one shown or the one chosen in Settings or on the Wi-Fi page), or the cover of the book being read. Firmware older than this value does not know `fixed` and starts with the default display settings. `auto_sleep` is the idle time in minutes before standby (10 by default). `standby` is how the device sleeps on battery (`power-off` by default; see section 10 of the user guide); firmware older than a value starts with the default display settings.
 
 ## Sleep images
 

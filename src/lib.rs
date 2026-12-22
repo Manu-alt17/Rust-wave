@@ -51,12 +51,14 @@ pub mod sd_layout;
 pub mod sd_log;
 pub mod sha256;
 pub mod shared_i2c;
+pub mod sleep_badge;
 pub mod sleep_cover;
 pub mod sleep_images;
 pub mod sleep_mode;
 pub mod sleep_network;
 pub mod sleep_tutorial;
 
+pub mod standby;
 pub mod storage;
 pub mod usb_disk;
 pub mod wifi_transfer;

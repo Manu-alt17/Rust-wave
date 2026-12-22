@@ -64,14 +64,16 @@ After a minute without input the panel controller goes into deep sleep with its 
 `src/power_key.rs` decodes the AXP2101 power-key interrupts:
 
 ```text
-Power short press -> standby: sleep screen, then PMIC power-off
+Power short press -> standby: sleep screen, then PMIC power-off or light sleep
 Power long press  -> display maintenance menu (src/power_key_menu.rs)
 Power press while off -> boot, restoring the route in use
 ```
 
-Standby draws the sleep screen (`src/sleep_images.rs` for the BMPs in `Wallpapers`, `src/sleep_cover.rs` for the current book's cover, `src/sleep_tutorial.rs` for the steps to add a wallpaper when the card has none), saves state, writes a shutdown marker to the PMIC and powers the board off. Should the power-off not happen, the MCU goes into deep sleep and SELECT wakes it; either way the next boot finds the marker and resumes. Automatic standby follows the idle time in the Display settings; it is held off while an audiobook plays or the microSD is connected to a PC.
+Standby draws the sleep screen (`src/sleep_images.rs` for the BMPs in `Wallpapers`, `src/sleep_cover.rs` for the current book's cover, `src/sleep_tutorial.rs` for the steps to add a wallpaper when the card has none), with the battery figure over it (`src/sleep_badge.rs`), and saves state. On battery it then follows the Display setting (`StandbyMode`); a power-off writes a shutdown marker to the PMIC first. Should the power-off not happen, the MCU goes into deep sleep and SELECT wakes it; either way the next boot finds the marker and resumes. Automatic standby follows the idle time in the Display settings; it is held off while an audiobook plays or the microSD is connected to a PC.
 
-So every wake is a full boot, kept short: no PSRAM self-test, no check of the app image by the bootloader at power-on (see `sdkconfig.defaults`), warnings-only logs. Volume, positions and preferences are on the card and read back at boot.
+A light sleep (`LightStandby` in `src/main.rs`) is not a reboot: the main loop goes on, asleep between its turns, woken by the PMIC interrupt line or every 30 seconds. At each wake it reads the battery and applies the rules of `src/standby.rs`, tested on the host: draw a new figure with a partial refresh, look for an update (external power only, hourly, with Wi-Fi up just for that), or switch off for good (`power_down`), 24 hours into the mixed mode or a minute after the cable is out in the modes that do not use light sleep on battery. On external power every standby is a light sleep. The cable powers a switched-off board on by itself (`PWRON_STATUS` bit 2 after a shutdown marker): such a boot draws nothing and goes straight into standby.
+
+Every other wake is a full boot, kept short: no PSRAM self-test, no check of the app image by the bootloader at power-on (see `sdkconfig.defaults`), warnings-only logs. Volume, positions and preferences are on the card and read back at boot.
 
 GPIO0 BOOT is Back. It never wakes or restarts the board, being a strapping pin.
 

@@ -75,8 +75,8 @@ mod firmware {
                 install_update_on_main_task, mark_running_slot_valid, poll_latest_release_check,
                 running_slot_pending_verify, spawn_latest_release_check,
             },
-            InstallProgress, OtaCheckState, OtaUiRequest, ReleaseCheckError, ReleaseInfo,
-            UpdateChannel, OTA_AUTO_CHECK_ENABLED, OTA_CHECK_INTERVAL_SECONDS, UPDATE_CONFIG_PATH,
+            load_found_update, save_found_update, InstallProgress, OtaCheckState, OtaUiRequest,
+            ReleaseCheckError, ReleaseInfo, UpdateChannel, FOUND_UPDATE_PATH, UPDATE_CONFIG_PATH,
         },
         panel_refresh::{
             parse_sleep_timestamp, wake_uses_fast_waveform, PanelGlobalReason,
@@ -106,11 +106,13 @@ mod firmware {
         runtime_memory::{debug_runtime_memory, log_runtime_memory},
         sd_layout, sd_log,
         shared_i2c::SharedI2cBus,
+        sleep_badge::draw_battery_badge,
         sleep_cover::{compose_cover_sleep_frame, SLEEP_COVER_HEIGHT, SLEEP_COVER_WIDTH},
         sleep_images::{SleepImageCatalog, SleepImageSelection, SLEEP_IMAGE_DIRECTORY},
         sleep_mode::{SleepModeState, SleepWakeCause},
         sleep_network::SleepNetworkState,
         sleep_tutorial::compose_no_wallpaper_frame,
+        standby::{stays_in_light_sleep, update_check_due, BatteryBadge, StandbyPolicy},
         storage::{
             StorageBrowser, StorageSnapshot, SDMMC_COMMAND_TIMEOUT_MS, SDMMC_STABLE_SPEED_KHZ,
             SD_MOUNT_POINT, STORAGE_IO_RETRY_ATTEMPTS,
@@ -259,15 +261,72 @@ mod firmware {
         Timer,
     }
 
+    /// How often a standby in light sleep looks at the battery and the cable.
+    /// Shorter than [`LIGHT_SLEEP_SAFETY_WAKE`], so every timer wake looks.
+    const STANDBY_LOOK_INTERVAL: Duration = Duration::from_secs(10);
+    /// How long the update check of a standby waits for a saved network.
+    const STANDBY_WIFI_LIMIT: Duration = Duration::from_secs(60);
+
+    /// A standby in light sleep, from entry to wake. The rules are in
+    /// [`waveshare_epd397_rust_app::standby`].
+    struct LightStandby {
+        policy: StandbyPolicy,
+        /// What the sleep screen says now.
+        badge: BatteryBadge,
+        entered: Instant,
+        looked: Option<Instant>,
+        /// Wi-Fi is on since then, to look for an update.
+        network_since: Option<Instant>,
+        /// The check itself was asked for.
+        checking: bool,
+        slept_ms: u64,
+        irq_wakes: u32,
+        timer_wakes: u32,
+        /// Light sleep failed: the loop stays awake until the wake.
+        unavailable: bool,
+    }
+
+    impl LightStandby {
+        fn new(mode: StandbyMode, badge: BatteryBadge) -> Self {
+            Self {
+                policy: StandbyPolicy::new(mode, badge.external, 0),
+                badge,
+                entered: Instant::now(),
+                looked: None,
+                network_since: None,
+                checking: false,
+                slept_ms: 0,
+                irq_wakes: 0,
+                timer_wakes: 0,
+                unavailable: false,
+            }
+        }
+
+        fn drain_details(&self) -> String {
+            format!(
+                " light-sleep-ms={} irq-wakes={} timer-wakes={}",
+                self.slept_ms, self.irq_wakes, self.timer_wakes
+            )
+        }
+    }
+
+    /// The battery as last sampled, for the sleep screen.
+    fn battery_badge(state: &AppState) -> BatteryBadge {
+        BatteryBadge {
+            percent: state.board.power.and_then(|power| power.battery_percent),
+            external: state.battery_charging(),
+        }
+    }
+
     /// Record the battery at standby entry (see [`STANDBY_BATTERY_PATH`]).
-    fn record_standby_battery(standby: StandbyMode, snapshot: Option<&PowerSnapshot>) {
+    fn record_standby_battery(mode: &str, snapshot: Option<&PowerSnapshot>) {
         let Some(snapshot) = snapshot else {
             let _ = std::fs::remove_file(STANDBY_BATTERY_PATH);
             return;
         };
         let line = format!(
             "mode={} mv-before={} pct-before={} vbus-before={}",
-            standby.marker(),
+            mode,
             snapshot
                 .battery_voltage_mv
                 .map_or("none".to_string(), |mv| mv.to_string()),
@@ -656,41 +715,17 @@ mod firmware {
 
         // Plugging a USB cable into a device the firmware powered off makes
         // the AXP2101 power the board back on by itself (VBUS insert is a
-        // hardware power-on source). The user did not ask for that, so go
-        // straight back off before the panel is touched: the sleep image
-        // stays on the glass and charging continues with the rails down.
-        // The marker is rewritten first so the next real Power-key press
-        // still resumes like any other PMIC wake. Limited to a genuine
-        // ESP32-S3 power-on reset so a flash/monitor reset over USB (which
-        // leaves `PWRON_STATUS` untouched) never bounces the board off.
-        if pmic_shutdown_marker
+        // hardware power-on source). Nobody asked for the device: it goes
+        // into standby as soon as it is up, where on external power it stays
+        // in light sleep, shows the charge on the sleep screen and looks for
+        // updates (see `standby`). Limited to a genuine ESP32-S3 power-on
+        // reset, so a flash/monitor reset over USB (which leaves
+        // `PWRON_STATUS` untouched) starts the device as usual.
+        let cable_boot = pmic_shutdown_marker
             && pwron_status.is_some_and(power::is_vbus_insert_power_on)
-            && unsafe { sys::esp_reset_reason() } == sys::esp_reset_reason_t_ESP_RST_POWERON
-        {
-            info!("rustmix-wave=pmic-vbus-power-on status=returning-off shutdown=pmic");
-            match panel_power.write_shutdown_marker() {
-                Ok(()) => {
-                    if let Err(error) = panel_power.power_off() {
-                        warn!("rustmix-wave=pmic-power-off status=failed reason=vbus-insert error={error:#}");
-                    } else {
-                        warn!("rustmix-wave=pmic-power-off status=returned-unexpectedly reason=vbus-insert");
-                    }
-                    // Same fallback as the sleep path: real MCU deep sleep,
-                    // woken by SELECT. Only returns if it could not be armed,
-                    // in which case boot simply continues as normal.
-                    if let Err(error) = mcu_deep_sleep::espidf::enter() {
-                        warn!("rustmix-wave=mcu-deep-sleep status=failed reason=vbus-insert error={error:#}");
-                        if let Err(error) = mcu_deep_sleep::espidf::set_light_sleep_enabled(true) {
-                            warn!(
-                                "rustmix-wave=power-management status=light-sleep-restore-failed error={error:#}"
-                            );
-                        }
-                    }
-                }
-                Err(error) => warn!(
-                    "rustmix-wave=pmic-shutdown-marker status=write-failed reason=vbus-insert error={error:#}"
-                ),
-            }
+            && unsafe { sys::esp_reset_reason() } == sys::esp_reset_reason_t_ESP_RST_POWERON;
+        if cable_boot {
+            info!("rustmix-wave=pmic-vbus-power-on status=standby-after-boot");
         }
         match panel_power.read_power_key_timing_config() {
             Ok((pwroff_en, irq_off_on_level)) => {
@@ -994,6 +1029,9 @@ mod firmware {
             "rustmix-wave=update-channel channel={} path={UPDATE_CONFIG_PATH}",
             state.ota_channel.marker()
         );
+        state.found_update =
+            load_found_update(FOUND_UPDATE_PATH, state.ota_channel, FIRMWARE_VERSION);
+        let mut saved_found_update = state.found_update.clone();
         // Shown on the Software Update screen: which bootloader this device
         // really has (one flashed by plain `espflash flash` is espflash's
         // own, not this project's).
@@ -1240,7 +1278,17 @@ mod firmware {
         // until the deferred work further below finishes (same as it always
         // has), so a press between this paint and then is queued, not
         // dropped or silently ignored.
-        if boot_cause.is_sleep_resume() {
+        if cable_boot {
+            // The glass keeps the sleep screen it has until the standby
+            // below draws its own. What the battery lost while off is read
+            // now, before the charge covers it.
+            let slept_seconds = std::fs::read_to_string(SLEEP_TIMESTAMP_PATH)
+                .ok()
+                .and_then(|text| parse_sleep_timestamp(&text))
+                .zip(reading_stats_now(&state))
+                .map(|(slept_at, now)| now.saturating_sub(slept_at));
+            log_standby_drain(&mut misc_power, slept_seconds, " wake=cable");
+        } else if boot_cause.is_sleep_resume() {
             let render_span = boot_profile::span("render-first-frame");
             render_frame(&mut frame, &state)?;
             render_span.end();
@@ -1512,11 +1560,8 @@ mod firmware {
         let mut last_charging_poll = Instant::now();
         let mut last_displayed_charging = state.battery_charging();
         let mut last_power_key_poll = Instant::now();
-        // Light-sleep standby bookkeeping, logged with the drain at the wake.
-        let mut light_sleep_ms: u64 = 0;
-        let mut light_sleep_wakes: u32 = 0;
-        let mut light_sleep_timer_wakes: u32 = 0;
-        let mut light_sleep_unavailable = false;
+        // `Some` while in a standby that is a light sleep.
+        let mut light_standby: Option<LightStandby> = None;
         let mut last_ota_check_attempt: Option<Instant> = None;
         let mut ota_self_test_confirmed = false;
         let mut last_reader_tick = Instant::now();
@@ -1664,6 +1709,35 @@ mod firmware {
             }
         }
         let power_key_polling_started = Instant::now();
+        if cable_boot {
+            info!("rustmix-wave=sleep-mode-enter trigger=cable-power-on");
+            light_standby = enter_deep_sleep_mode(
+                &mut panel,
+                &mut frame,
+                &mut state,
+                &mut panel_refresh,
+                &mut sleep_images,
+                &mut sleep_mode,
+                &mut sleep_wake_guard,
+                &mut sleep_wake_guard_started_at,
+                &mut wifi_transfer_server,
+                &network_config,
+                &mut network_provision_join_pending,
+                portal_via_hotspot,
+                &mut storage_browser,
+                audio_engine.as_ref(),
+                &mut network_runtime,
+                &mut sleep_network,
+                &mut last_network_fingerprint,
+                &mut last_network_log,
+                &mut wifi_suspended_for_reading,
+                &mut reader_route_active_since,
+                &mut board_services,
+                &mut misc_power,
+                &mut audio_suspended_for_reading,
+                &mut reading_stats_tracker,
+            )?;
+        }
         loop {
             if power_profile::ENABLED
                 && last_power_profile_log.elapsed()
@@ -2013,9 +2087,12 @@ mod firmware {
                 }
                 reader_route_active_since = None;
             }
-            let reader_power_save_ready = reader_route_active_since.is_some_and(|since| {
-                since.elapsed() >= Duration::from_secs(READER_POWER_SAVE_GRACE_SECONDS)
-            });
+            // A standby has already cut both, and turns Wi-Fi on by itself to
+            // look for updates.
+            let reader_power_save_ready = !sleep_mode.is_sleeping()
+                && reader_route_active_since.is_some_and(|since| {
+                    since.elapsed() >= Duration::from_secs(READER_POWER_SAVE_GRACE_SECONDS)
+                });
 
             if reader_power_save_ready
                 && !wifi_suspended_for_reading
@@ -2110,26 +2187,23 @@ mod firmware {
                                 last_power_key_poll = Instant::now();
                                 continue;
                             }
-                            if state.display.standby == StandbyMode::LightSleep {
+                            if let Some(standby) = light_standby.take() {
                                 log_standby_drain(
                                     &mut misc_power,
-                                    sleep_wake_guard_started_at
-                                        .map(|started_at| started_at.elapsed().as_secs()),
-                                    &format!(
-                                        " light-sleep-ms={light_sleep_ms} irq-wakes={light_sleep_wakes} timer-wakes={light_sleep_timer_wakes}"
-                                    ),
+                                    Some(standby.entered.elapsed().as_secs()),
+                                    &standby.drain_details(),
                                 );
                             }
-                            light_sleep_ms = 0;
-                            light_sleep_wakes = 0;
-                            light_sleep_timer_wakes = 0;
-                            light_sleep_unavailable = false;
                             sleep_wake_guard.reset_after_wake();
                             sleep_wake_guard_started_at = None;
                             let restore_route = sleep_mode.exit(SleepWakeCause::PowerKey);
                             panel.initialize()?;
                             state.panel_awake = true;
                             state.router.navigate_to(restore_route);
+                            // The clock and the battery of now, not those of
+                            // the standby entry.
+                            state.update_board_snapshot(board_services.read_light_snapshot());
+                            last_displayed_charging = state.battery_charging();
                             if restore_route == ScreenRoute::Home {
                                 // Same Continue Reading card as the deep-sleep
                                 // boot path above -- the remaining-time clause
@@ -2159,6 +2233,17 @@ mod firmware {
                                     "sleep-image",
                                 );
                             }
+                            // Standby cut the codec's power, and this wake is
+                            // no reboot: an engine already in use needs its
+                            // codec set up again.
+                            if audio_engine.is_some() {
+                                resume_audio_after_reading(
+                                    audio_engine.as_ref(),
+                                    &mut misc_power,
+                                    &mut state,
+                                );
+                            }
+                            audio_suspended_for_reading = false;
                             wifi_suspended_for_reading = false;
                             reader_route_active_since = None;
                             last_activity = Instant::now();
@@ -2184,7 +2269,7 @@ mod firmware {
                             info!("rustmix-wave=power-key outcome=sleep-ignored reason=download-running");
                             last_activity = Instant::now();
                         } else {
-                            enter_deep_sleep_mode(
+                            light_standby = enter_deep_sleep_mode(
                                 &mut panel,
                                 &mut frame,
                                 &mut state,
@@ -2223,36 +2308,152 @@ mod firmware {
 
             // Light-sleep standby: the software sleep state above, with the
             // chip asleep between turns of this loop. Only the PMIC IRQ line
-            // wakes it; anything but the Power key (another PMIC interrupt)
-            // just comes back here and sleeps again. Should light sleep not
-            // work, the loop stays awake and the Power-key poll still wakes
-            // the device, as in the plain software sleep.
-            if sleep_mode.is_sleeping()
-                && state.display.standby == StandbyMode::LightSleep
-                && power_key_available
-                && !light_sleep_unavailable
-            {
-                match light_sleep_until_pmic_irq(&mut misc_power) {
-                    Ok(Some((slept, wake))) => {
-                        light_sleep_ms = light_sleep_ms.saturating_add(slept.as_millis() as u64);
-                        if wake == LightSleepWake::PmicIrq {
-                            light_sleep_wakes = light_sleep_wakes.saturating_add(1);
-                        } else {
-                            light_sleep_timer_wakes = light_sleep_timer_wakes.saturating_add(1);
+            // and the safety timer wake it; anything but the Power key just
+            // comes back here, looks at the battery and sleeps again. Should
+            // light sleep not work, the loop stays awake and the Power-key
+            // poll still wakes the device, as in the plain software sleep.
+            if let Some(standby) = light_standby.as_mut() {
+                if standby
+                    .looked
+                    .map_or(true, |at| at.elapsed() >= STANDBY_LOOK_INTERVAL)
+                {
+                    standby.looked = Some(Instant::now());
+                    state.update_board_snapshot(board_services.read_light_snapshot());
+                    // An unreadable PMIC says nothing about the cable:
+                    // everything waits for the next look.
+                    if state.board.power.is_some() {
+                        let badge = battery_badge(&state);
+                        if standby.badge.needs_redraw(badge) {
+                            match redraw_battery_badge(&mut panel, &mut frame, badge) {
+                                Ok(()) => info!(
+                                    "rustmix-wave=standby-badge percent={:?} external={}",
+                                    badge.percent, badge.external
+                                ),
+                                Err(error) => warn!(
+                                    "rustmix-wave=standby-badge status=failed error={error:#}"
+                                ),
+                            }
+                            // Also after a failure: the next change tries
+                            // again, not every look.
+                            standby.badge = badge;
                         }
-                        // Poll the Power key at once: the wake is most
-                        // likely its press.
-                        last_power_key_poll = Instant::now()
-                            .checked_sub(Duration::from_millis(POWER_KEY_POLL_MS))
-                            .unwrap_or(last_power_key_poll);
+                        if standby.network_since.is_none()
+                            && sleep_network.is_suspended()
+                            && network_config.is_some()
+                            && ota_check_in_flight.is_none()
+                            && state.ota.can_check()
+                            && update_check_due(
+                                badge.external,
+                                last_ota_check_attempt.map(|last| last.elapsed()),
+                            )
+                        {
+                            last_ota_check_attempt = Some(Instant::now());
+                            standby.network_since = Some(Instant::now());
+                            standby.checking = false;
+                            resume_network(
+                                &mut network_runtime,
+                                network_config.as_ref(),
+                                &mut state,
+                                &mut sleep_network,
+                                &mut last_network_fingerprint,
+                                &mut last_network_log,
+                                "standby-update-check",
+                            );
+                        }
+                        // With no Power key to wake it, a light sleep would
+                        // never end: off, the key works in the PMIC itself.
+                        if standby.network_since.is_none()
+                            && (standby
+                                .policy
+                                .power_off_due(badge.external, standby.entered.elapsed().as_secs())
+                                || !power_key_available && !standby.unavailable)
+                        {
+                            let slept = standby.entered.elapsed().as_secs();
+                            info!("rustmix-wave=light-sleep status=ending slept-s={slept}");
+                            log_standby_drain(
+                                &mut misc_power,
+                                Some(slept),
+                                &format!("{} wake=none", standby.drain_details()),
+                            );
+                            let off = match standby.policy.mode() {
+                                StandbyMode::DeepSleep => StandbyMode::DeepSleep,
+                                _ => StandbyMode::PowerOff,
+                            };
+                            record_standby_battery(
+                                &format!("{}-after-light-s={slept}", off.marker()),
+                                state.board.power.as_ref(),
+                            );
+                            append_boot_timing_log(&format!(
+                                "rustmix-wave=sleep-entry method={} after-light-sleep-s={slept}",
+                                off.marker()
+                            ));
+                            power_down(&mut misc_power, off);
+                            // Still here: neither way of switching off worked.
+                            standby.policy.note_power_off_failed();
+                            standby.unavailable = !power_key_available;
+                        }
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        light_sleep_unavailable = true;
-                        warn!("rustmix-wave=light-sleep status=unavailable error={error:#}");
-                        append_boot_timing_log(&format!(
-                            "rustmix-wave=light-sleep status=unavailable error={error:#}"
-                        ));
+                }
+                if let Some(since) = standby.network_since {
+                    let wifi = state.network.wifi_state;
+                    if !standby.checking && wifi == WifiConnectionState::Connected {
+                        standby.checking = state.request_ota_background_check();
+                    }
+                    let finished = if standby.checking {
+                        ota_check_in_flight.is_none() && state.ota != OtaCheckState::Checking
+                    } else {
+                        matches!(
+                            wifi,
+                            WifiConnectionState::Connected | WifiConnectionState::Failed
+                        ) || since.elapsed() >= STANDBY_WIFI_LIMIT
+                    };
+                    if finished {
+                        info!(
+                            "rustmix-wave=standby-update-check checked={} found={:?}",
+                            standby.checking, state.found_update
+                        );
+                        standby.network_since = None;
+                        suspend_network(
+                            &mut network_runtime,
+                            &mut state,
+                            &mut sleep_network,
+                            &mut last_network_fingerprint,
+                            &mut last_network_log,
+                            "standby-update-check",
+                        );
+                    }
+                }
+                if power_key_available
+                    && !standby.unavailable
+                    && standby.network_since.is_none()
+                    && ota_check_in_flight.is_none()
+                {
+                    match light_sleep_until_pmic_irq(&mut misc_power) {
+                        Ok(Some((slept, wake))) => {
+                            standby.slept_ms =
+                                standby.slept_ms.saturating_add(slept.as_millis() as u64);
+                            if wake == LightSleepWake::PmicIrq {
+                                standby.irq_wakes = standby.irq_wakes.saturating_add(1);
+                                // The cable going in or out is one of the
+                                // interrupts: look, after the Power key.
+                                standby.looked = None;
+                            } else {
+                                standby.timer_wakes = standby.timer_wakes.saturating_add(1);
+                            }
+                            // Poll the Power key at once: the wake is most
+                            // likely its press.
+                            last_power_key_poll = Instant::now()
+                                .checked_sub(Duration::from_millis(POWER_KEY_POLL_MS))
+                                .unwrap_or(last_power_key_poll);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            standby.unavailable = true;
+                            warn!("rustmix-wave=light-sleep status=unavailable error={error:#}");
+                            append_boot_timing_log(&format!(
+                                "rustmix-wave=light-sleep status=unavailable error={error:#}"
+                            ));
+                        }
                     }
                 }
             }
@@ -2283,7 +2484,7 @@ mod firmware {
                 info!(
                     "rustmix-wave=sleep-mode-enter trigger=idle-timeout idle-seconds={idle_seconds}"
                 );
-                enter_deep_sleep_mode(
+                light_standby = enter_deep_sleep_mode(
                     &mut panel,
                     &mut frame,
                     &mut state,
@@ -2331,23 +2532,18 @@ mod firmware {
             if let Some(receiver) = ota_check_in_flight.as_ref() {
                 if let Some(outcome) = poll_latest_release_check(receiver) {
                     ota_check_in_flight = None;
-                    let update_found = outcome.is_update_available();
+                    let found_before = state.found_update.clone();
                     state.update_ota_state(outcome);
-                    // Only interrupt an idle Home screen; a user already
-                    // browsing elsewhere sees the result the next time they
-                    // open Settings > Software Update.
-                    if update_found
-                        && state.panel_awake
-                        && state.active_route() == ScreenRoute::Home
-                    {
-                        state.router.navigate_to(ScreenRoute::OtaUpdate);
-                    }
-                    if state.panel_awake
-                        && matches!(
-                            state.active_route(),
-                            ScreenRoute::Home | ScreenRoute::OtaUpdate
-                        )
-                    {
+                    // The Update screen shows how the check ended; the menus
+                    // on the way to it only change when their label does.
+                    let redraw = match state.active_route() {
+                        ScreenRoute::OtaUpdate => true,
+                        ScreenRoute::Home | ScreenRoute::Settings => {
+                            state.found_update != found_before
+                        }
+                        _ => false,
+                    };
+                    if state.panel_awake && redraw {
                         refresh_screen(
                             &mut panel,
                             &mut frame,
@@ -2358,24 +2554,39 @@ mod firmware {
                     }
                 }
             }
+            if state.found_update != saved_found_update {
+                match save_found_update(
+                    FOUND_UPDATE_PATH,
+                    state.ota_channel,
+                    state.found_update.as_deref(),
+                ) {
+                    Ok(()) => info!(
+                        "rustmix-wave=found-update status=saved version={:?}",
+                        state.found_update
+                    ),
+                    Err(error) => {
+                        warn!("rustmix-wave=found-update status=save-failed error={error}");
+                    }
+                }
+                saved_found_update = state.found_update.clone();
+            }
 
-            // `!is_update_available()`: once the periodic check has found a
-            // pending update, stop re-checking every `OTA_CHECK_INTERVAL_SECONDS`
-            // -- notify once and wait for the user to act, rather than
-            // re-fetching the same GitHub release info daily until they
-            // install it. The Settings > Software Update screen's manual
-            // "Check Now" button is a separate request path and is
-            // unaffected, so the user can still re-check on demand.
-            if OTA_AUTO_CHECK_ENABLED
+            // Updates are looked for by themselves only on external power,
+            // once an hour: here while the device is in use, in the standby
+            // block above while it sleeps. Never under the eyes of whoever
+            // is on the Update screen, about to press SELECT.
+            if !sleep_mode.is_sleeping()
+                && state.active_route() != ScreenRoute::OtaUpdate
+                && ota_check_in_flight.is_none()
                 && !sleep_network.is_suspended()
-                && state.ota.can_check()
-                && !state.ota.is_update_available()
+                && !remote_service.download_running()
                 && state.network.wifi_state == WifiConnectionState::Connected
-                && last_ota_check_attempt.map_or(true, |last| {
-                    last.elapsed() >= Duration::from_secs(OTA_CHECK_INTERVAL_SECONDS)
-                })
+                && update_check_due(
+                    state.battery_charging(),
+                    last_ota_check_attempt.map(|last| last.elapsed()),
+                )
+                && state.request_ota_background_check()
             {
-                state.request_ota_background_check();
                 last_ota_check_attempt = Some(Instant::now());
             }
             // Wi-Fi is off while a book is read and comes back as the
@@ -4198,16 +4409,9 @@ mod firmware {
         *last_network_log = Instant::now();
     }
 
-    /// Enter real MCU hardware deep sleep: show a sleep-confirmation image,
-    /// tear down Wi-Fi transfer/audio/network, cut the panel and audio
-    /// PMIC rails, disarm the RTC alarm, and arm
-    /// GPIO5 as the wakeup source. Shared by both triggers into this path --
-    /// an explicit power-key press and the idle-timeout auto-sleep check --
-    /// so the two can never drift into two different sleep-entry sequences.
-    #[allow(clippy::too_many_arguments)]
     /// Wait, at most a few seconds, for the Back key (GPIO0, active low) to be
     /// released before the power is cut. See the call in
-    /// [`enter_deep_sleep_mode`].
+    /// [`power_down`].
     fn wait_for_back_release() {
         const BACK_GPIO: i32 = 0;
         const LIMIT: Duration = Duration::from_secs(10);
@@ -4236,6 +4440,131 @@ mod firmware {
         }
     }
 
+    /// Put a new battery figure on the sleep screen, with a partial refresh:
+    /// no flash. `frame` is what the glass shows; the panel is asleep before
+    /// and after, so `AppState::panel_awake` stays false throughout.
+    fn redraw_battery_badge<SPI, DC, RST, CS, BUSY, DELAY, POWER>(
+        panel: &mut Epaper397<SPI, DC, RST, CS, BUSY, DELAY, POWER>,
+        frame: &mut FrameBuffer,
+        badge: BatteryBadge,
+    ) -> Result<()>
+    where
+        SPI: embedded_hal::spi::SpiBus<u8>,
+        SPI::Error: core::fmt::Debug,
+        DC: embedded_hal::digital::OutputPin,
+        DC::Error: core::fmt::Debug,
+        RST: embedded_hal::digital::OutputPin,
+        RST::Error: core::fmt::Debug,
+        CS: embedded_hal::digital::OutputPin,
+        CS::Error: core::fmt::Debug,
+        BUSY: embedded_hal::digital::InputPin,
+        BUSY::Error: core::fmt::Debug,
+        DELAY: DelayNs,
+        POWER: waveshare_epd397_rust_app::power::PanelPower,
+    {
+        let shown = panel
+            .initialize()
+            .and_then(|()| panel.load_base_silent(frame.as_bytes()))
+            .and_then(|()| {
+                draw_battery_badge(frame, badge);
+                panel.show_partial_fullscreen(frame.as_bytes())
+            });
+        // Whatever happened, the panel must not stay powered.
+        let slept = panel.sleep();
+        shown.and(slept)
+    }
+
+    /// Switch off for good from standby: cut the power at the PMIC
+    /// ([`StandbyMode::PowerOff`]) or, for any other mode and when that does
+    /// not work, put the chip in deep sleep. Everything worth keeping must
+    /// be on the card. Returns only if neither worked.
+    fn power_down<I2C>(misc_power: &mut Axp2101<I2C>, standby: StandbyMode)
+    where
+        I2C: embedded_hal::i2c::I2c,
+        I2C::Error: core::fmt::Debug,
+    {
+        // Back is GPIO0, a boot strapping pin: held while the board gets
+        // power again, it starts the chip's ROM download mode instead of
+        // this firmware, and the device stays on the sleep screen until a
+        // long press of Power cuts it. Power-key and Back pressed together
+        // to enter standby is exactly that hand position, so power is cut
+        // only once Back is up.
+        wait_for_back_release();
+        if standby == StandbyMode::PowerOff {
+            let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::SleepMarkerPending);
+        }
+        let pmic_shutdown_attempted = standby == StandbyMode::PowerOff
+            && match misc_power.write_shutdown_marker() {
+                Ok(()) => {
+                    let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::PowerOffIssued);
+                    // `power_off()` does not return on real hardware: the rails
+                    // collapse before this call site can observe anything.
+                    // Should it somehow return `Ok(())` (the I2C ACK landing a
+                    // moment before power is actually cut), treat that exactly
+                    // like an error -- fall through to the deep-sleep fallback
+                    // rather than assuming the device is already off.
+                    let outcome = match misc_power.power_off() {
+                        Err(error) => {
+                            warn!("rustmix-wave=pmic-power-off status=failed error={error:#}");
+                            format!("failed error={error:#}")
+                        }
+                        Ok(()) => {
+                            warn!("rustmix-wave=pmic-power-off status=returned-unexpectedly");
+                            "returned-unexpectedly".to_string()
+                        }
+                    };
+                    // Only SELECT wakes the deep-sleep fallback.
+                    append_boot_timing_log(&format!(
+                    "rustmix-wave=pmic-power-off status={outcome} fallback=mcu-deep-sleep wake=select-only"
+                ));
+                    true
+                }
+                Err(error) => {
+                    warn!("rustmix-wave=pmic-shutdown-marker status=write-failed error={error:#}");
+                    append_boot_timing_log(&format!(
+                    "rustmix-wave=pmic-shutdown-marker status=write-failed error={error:#} fallback=mcu-deep-sleep wake=select-only"
+                ));
+                    false
+                }
+            };
+        let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::DeepSleepFallback);
+        if pmic_shutdown_attempted {
+            info!("rustmix-wave=mcu-deep-sleep status=fallback-after-pmic-power-off-attempt");
+        }
+
+        // Fallback: real MCU hardware deep sleep. On success this call does
+        // not return: the chip powers down and `run()` starts over from the
+        // top on the next GPIO5 press. Only a failure to disable automatic
+        // light sleep first or to arm the wakeup source returns here, in
+        // which case the state above (sleep image shown, ALDO3 off, Wi-Fi
+        // suspended) is left in place and the event loop keeps running as a
+        // software-only fallback so the board is never stranded asleep with
+        // no way to wake it.
+        if let Err(error) = mcu_deep_sleep::espidf::enter() {
+            warn!("rustmix-wave=mcu-deep-sleep status=fallback-software-only error={error:#}");
+            append_boot_timing_log(&format!(
+                "rustmix-wave=mcu-deep-sleep status=fallback-software-only error={error:#}"
+            ));
+            // `enter` only ever turns light sleep off, so whether it failed
+            // before or after doing so, the running loop below needs it
+            // back.
+            if let Err(error) = mcu_deep_sleep::espidf::set_light_sleep_enabled(true) {
+                warn!(
+                    "rustmix-wave=power-management status=light-sleep-restore-failed error={error:#}"
+                );
+            }
+        }
+    }
+
+    /// Go into standby: show the sleep screen, stop the Wi-Fi page, audio and
+    /// network, cut the panel and audio rails, then sleep the way the
+    /// Display setting and the power source ask for (see
+    /// [`stays_in_light_sleep`]). A light sleep returns `Some`, and the main
+    /// loop carries it on; power-off and deep sleep end in a reboot at the
+    /// wake, and return `None` only if they failed. Shared by every way into
+    /// standby -- the Power key, the idle timeout, a cable plugged into a
+    /// device that was off -- so they cannot drift apart.
+    #[allow(clippy::too_many_arguments)]
     fn enter_deep_sleep_mode<SPI, DC, RST, CS, BUSY, DELAY, POWER, BoardI2c, PmicI2c>(
         panel: &mut Epaper397<SPI, DC, RST, CS, BUSY, DELAY, POWER>,
         frame: &mut FrameBuffer,
@@ -4261,7 +4590,7 @@ mod firmware {
         misc_power: &mut Axp2101<PmicI2c>,
         audio_suspended_for_reading: &mut bool,
         reading_stats_tracker: &mut ReadingStatsTracker,
-    ) -> Result<()>
+    ) -> Result<Option<LightStandby>>
     where
         SPI: embedded_hal::spi::SpiBus<u8>,
         SPI::Error: core::fmt::Debug,
@@ -4290,8 +4619,11 @@ mod firmware {
         // confirmation the command was received; making them wait through
         // network suspend first defeats that.
         let restore_route = state.power_key_sleep_restore_route();
-        let (sleep_frame, sleep_label) =
+        let (mut sleep_frame, sleep_label) =
             select_sleep_frame(state, sleep_images, restore_route.is_reader_active());
+        state.update_board_snapshot(board_services.read_light_snapshot());
+        let badge = battery_badge(state);
+        draw_battery_badge(&mut sleep_frame, badge);
         if !state.panel_awake {
             panel.initialize()?;
             state.panel_awake = true;
@@ -4461,11 +4793,14 @@ mod firmware {
             ),
             Err(error) => format!("battery=read-failed error={error:#}"),
         };
-        record_standby_battery(standby, snapshot.as_ref().ok());
-        let method = match standby {
-            StandbyMode::PowerOff => "pmic-power-off",
-            StandbyMode::DeepSleep => "mcu-deep-sleep",
-            StandbyMode::LightSleep => "light-sleep",
+        record_standby_battery(standby.marker(), snapshot.as_ref().ok());
+        let light_sleep = stays_in_light_sleep(standby, badge.external);
+        let method = if light_sleep {
+            "light-sleep"
+        } else if standby == StandbyMode::DeepSleep {
+            "mcu-deep-sleep"
+        } else {
+            "pmic-power-off"
         };
         append_boot_timing_log(&format!(
             "rustmix-wave=sleep-entry uptime-ms={uptime_ms} restore-route={} method={method} {battery}",
@@ -4475,82 +4810,12 @@ mod firmware {
         // software sleep state (sleep screen shown, rails and Wi-Fi off),
         // putting the chip to sleep on every turn until the Power key wakes
         // it through the PMIC IRQ line. See `light_sleep_until_pmic_irq`.
-        if standby == StandbyMode::LightSleep {
+        if light_sleep {
             info!("rustmix-wave=light-sleep status=entering wake=pmic-irq-gpio{PMIC_IRQ_GPIO}");
-            return Ok(());
+            return Ok(Some(LightStandby::new(standby, badge)));
         }
-        // Back is GPIO0, a boot strapping pin: held while the board gets
-        // power again, it starts the chip's ROM download mode instead of
-        // this firmware, and the device stays on the sleep screen until a
-        // long press of Power cuts it. Power-key and Back pressed together
-        // to enter standby is exactly that hand position, so power is cut
-        // only once Back is up.
-        wait_for_back_release();
-        if standby == StandbyMode::PowerOff {
-            let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::SleepMarkerPending);
-        }
-        let pmic_shutdown_attempted = standby == StandbyMode::PowerOff
-            && match misc_power.write_shutdown_marker() {
-                Ok(()) => {
-                    let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::PowerOffIssued);
-                    // `power_off()` does not return on real hardware: the rails
-                    // collapse before this call site can observe anything.
-                    // Should it somehow return `Ok(())` (the I2C ACK landing a
-                    // moment before power is actually cut), treat that exactly
-                    // like an error -- fall through to the deep-sleep fallback
-                    // rather than assuming the device is already off.
-                    let outcome = match misc_power.power_off() {
-                        Err(error) => {
-                            warn!("rustmix-wave=pmic-power-off status=failed error={error:#}");
-                            format!("failed error={error:#}")
-                        }
-                        Ok(()) => {
-                            warn!("rustmix-wave=pmic-power-off status=returned-unexpectedly");
-                            "returned-unexpectedly".to_string()
-                        }
-                    };
-                    // Only SELECT wakes the deep-sleep fallback.
-                    append_boot_timing_log(&format!(
-                    "rustmix-wave=pmic-power-off status={outcome} fallback=mcu-deep-sleep wake=select-only"
-                ));
-                    true
-                }
-                Err(error) => {
-                    warn!("rustmix-wave=pmic-shutdown-marker status=write-failed error={error:#}");
-                    append_boot_timing_log(&format!(
-                    "rustmix-wave=pmic-shutdown-marker status=write-failed error={error:#} fallback=mcu-deep-sleep wake=select-only"
-                ));
-                    false
-                }
-            };
-        let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::DeepSleepFallback);
-        if pmic_shutdown_attempted {
-            info!("rustmix-wave=mcu-deep-sleep status=fallback-after-pmic-power-off-attempt");
-        }
-
-        // Fallback: real MCU hardware deep sleep. On success this call does
-        // not return: the chip powers down and `run()` starts over from the
-        // top on the next GPIO5 press. Only a failure to disable automatic
-        // light sleep first or to arm the wakeup source returns here, in
-        // which case the state above (sleep image shown, ALDO3 off, Wi-Fi
-        // suspended) is left in place and the event loop keeps running as a
-        // software-only fallback so the board is never stranded asleep with
-        // no way to wake it.
-        if let Err(error) = mcu_deep_sleep::espidf::enter() {
-            warn!("rustmix-wave=mcu-deep-sleep status=fallback-software-only error={error:#}");
-            append_boot_timing_log(&format!(
-                "rustmix-wave=mcu-deep-sleep status=fallback-software-only error={error:#}"
-            ));
-            // `enter` only ever turns light sleep off, so whether it failed
-            // before or after doing so, the running loop below needs it
-            // back.
-            if let Err(error) = mcu_deep_sleep::espidf::set_light_sleep_enabled(true) {
-                warn!(
-                    "rustmix-wave=power-management status=light-sleep-restore-failed error={error:#}"
-                );
-            }
-        }
-        Ok(())
+        power_down(misc_power, standby);
+        Ok(None)
     }
 
     /// Cut power to the ES8311 codec + onboard mic (AXP2101 ALDO2) while

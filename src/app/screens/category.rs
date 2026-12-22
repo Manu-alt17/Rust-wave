@@ -65,11 +65,6 @@ const CONTINUE_TILE_CORNER_RADIUS: Size = Size::new(16, 16);
 /// concentric with the tile border around it rather than flatter or sharper
 /// than the frame it sits `CONTINUE_TILE_PAD` from.
 const CONTINUE_TILE_THUMB_CORNER_RADIUS: i32 = 12;
-/// Selected-tile indicator dot, matching `home_tile`'s.
-const CONTINUE_TILE_DOT_SIZE: Size = Size::new(10, 10);
-const CONTINUE_TILE_DOT_INSET: i32 = 18;
-/// Space kept between the caption and the selection dot.
-const CONTINUE_TILE_CAPTION_DOT_GAP: i32 = 6;
 
 /// Continue Reading's full-width hero card (cover, title, reading progress),
 /// drawn only on the Home dashboard (see `screens::home::render_home`) —
@@ -98,16 +93,6 @@ pub(crate) fn draw_continue_reading_tile(
     )
     .into_styled(border)
     .draw(display)?;
-
-    if selected {
-        let dot_top_left = Point::new(
-            top_left.x + width - CONTINUE_TILE_DOT_INSET - CONTINUE_TILE_DOT_SIZE.width as i32,
-            top_left.y + CONTINUE_TILE_DOT_INSET,
-        );
-        Rectangle::new(dot_top_left, CONTINUE_TILE_DOT_SIZE)
-            .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
-            .draw(display)?;
-    }
 
     // Home is always Portrait (every route except ReaderPage
     // forces it — see `AppState::sync_orientation_for_active_route`), so
@@ -163,16 +148,10 @@ pub(crate) fn draw_continue_reading_tile(
 
     let caption = t(locale, "CONTINUE READING", "CONTINUA");
     let caption_line_step = i32::from(caption_style.line_height());
-    // The caption shares the tile's top edge with the selection dot: it
-    // stays clear of the dot whether or not the dot is showing, so selecting
-    // the tile never reflows it.
-    let dot_left =
-        top_left.x + width - CONTINUE_TILE_DOT_INSET - CONTINUE_TILE_DOT_SIZE.width as i32;
-    let caption_width = (dot_left - CONTINUE_TILE_CAPTION_DOT_GAP - text_left).clamp(0, text_width);
     for line in wrap_to_width(
         caption_style,
         caption,
-        caption_width,
+        text_width,
         CONTINUE_TILE_CAPTION_MAX_LINES,
     ) {
         let baseline = cursor_top + caption_line_step;
@@ -376,7 +355,9 @@ const TILE_GRID_LEFT: i32 = 22;
 /// First row's top, directly below the shared product header — tight like
 /// the Library grid's own top, now that tiles are compact rather than full
 /// size.
-const TILE_GRID_TOP: i32 = 46;
+/// The same as the first card on Home, which leaves room under the header for
+/// a tile's notice label.
+const TILE_GRID_TOP: i32 = 54;
 /// Bottom edge content must stay clear of. Matches the y every other screen's
 /// footer separator sits at (`widgets::footer::draw_footer`), even though
 /// this screen draws no footer of its own, so the grid's bottom margin still
@@ -420,6 +401,7 @@ fn render_tile_grid(
             Point::new(x, y),
             entry,
             index == selected,
+            state.tile_has_notice(entry.route),
             state.display,
             locale,
         )?;

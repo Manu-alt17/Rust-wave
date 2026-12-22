@@ -267,6 +267,22 @@ fn scenarios() -> Vec<(String, Arrange)> {
         "settings",
         Box::new(|state| state.router.navigate_to(ScreenRoute::Settings)),
     );
+    // The label on the tiles that lead to an update, on a tile that is
+    // selected and on one that is not.
+    for (name, route, selected) in [
+        ("home-update-label", ScreenRoute::Home, 0),
+        ("home-update-label-selected", ScreenRoute::Home, 4),
+        ("settings-update-label", ScreenRoute::Settings, 0),
+    ] {
+        add(
+            name,
+            Box::new(move |state| {
+                state.found_update = Some("v1.6.0-beta.8".into());
+                state.home_selected = selected;
+                state.router.navigate_to(route);
+            }),
+        );
+    }
 
     // --- Library -----------------------------------------------------------
     add(
@@ -1289,7 +1305,7 @@ fn scenarios() -> Vec<(String, Arrange)> {
     add(
         "display-standby-mode-row",
         Box::new(|state| {
-            state.display.standby = crate::app::display::StandbyMode::LightSleep;
+            state.display.standby = crate::app::display::StandbyMode::Mixed;
             state.display_action_selected = 4;
             state.router.navigate_to(ScreenRoute::Display);
         }),
@@ -1863,6 +1879,49 @@ fn save_png(frame: &FrameBuffer, orientation: DisplayOrientation, path: &std::pa
         }
     }
     canvas.save(path).unwrap();
+}
+
+/// The battery label on sleep screens, only drawn for a look at it: set
+/// `UX_AUDIT_OUT` to get the pictures.
+#[test]
+fn battery_badge_previews() {
+    let Some(dir) = std::env::var("UX_AUDIT_OUT").ok().map(PathBuf::from) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let badge = |percent, external| crate::standby::BatteryBadge {
+        percent: Some(percent),
+        external,
+    };
+    let wallpaper = crate::sleep_images::decode_sleep_bmp(include_bytes!(
+        "../../examples/sd-card/Wallpapers/SLEEP.BMP"
+    ))
+    .unwrap();
+    for (name, badge) in [
+        ("sleep-badge-battery", badge(93, false)),
+        ("sleep-badge-charging", badge(62, true)),
+        ("sleep-badge-full", badge(100, true)),
+        ("sleep-badge-low", badge(7, false)),
+    ] {
+        let mut frame = wallpaper.clone();
+        crate::sleep_badge::draw_battery_badge(&mut frame, badge);
+        save_png(
+            &frame,
+            DisplayOrientation::Portrait,
+            &dir.join(format!("{name}.png")),
+        );
+    }
+    let mut frame = crate::sleep_tutorial::compose_no_wallpaper_frame(
+        Locale::Italian,
+        UiFontSize::Large,
+        SleepScreenMode::BookCover,
+    );
+    crate::sleep_badge::draw_battery_badge(&mut frame, badge(93, false));
+    save_png(
+        &frame,
+        DisplayOrientation::Portrait,
+        &dir.join("sleep-badge-no-wallpaper.png"),
+    );
 }
 
 fn visible(rec: &Rec) -> bool {

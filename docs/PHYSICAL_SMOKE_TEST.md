@@ -40,6 +40,10 @@ Run this checklist after a release build or any cross-cutting runtime change. Do
 4. With a book open, power off and on again: the same book reopens at the same page.
 5. Set Settings → Schermo → standby to 5 minutes, leave the device: it goes into standby by itself. It must not while an audiobook plays.
 6. Set the sleep screen to the book cover and power off with a book open: its cover is on the glass, including progressive-JPEG covers.
+7. The battery percentage is in the bottom right corner of the sleep screen.
+8. With the device off, plug in a charger: within a few seconds it shows the sleep screen with the charging symbol, not Home. Unplug: in **Spegnimento** it is off about a minute and a half later (`System/BOOTTIME.LOG` gets `after-light-sleep-s=`). In **Mista** Power still wakes it at once.
+9. In **Mista**, play an audiobook, stop it, go into standby and wake: the audiobook still plays, and the header clock is right.
+10. On the charger with a saved Wi-Fi network in reach and an older firmware: within an hour **Opzioni** and **Aggiorna** carry the NUOVO label, also when the device was in standby.
 
 ## Reader
 

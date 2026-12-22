@@ -26,15 +26,6 @@ pub const MAX_RELEASE_RESPONSE_BYTES: usize = 16 * 1024;
 /// TLS throughput, small enough to keep worker stack/heap use tiny. Nothing
 /// ever buffers a whole firmware image at once.
 pub const OTA_DOWNLOAD_CHUNK_BYTES: usize = 4096;
-/// How often the main loop checks GitHub for a new release in the
-/// background, while Wi-Fi is connected. The Settings > Software Update
-/// screen can always trigger an immediate check regardless of this timer.
-pub const OTA_CHECK_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
-/// Whether that background check runs at all. Off until this firmware has
-/// a release repository of its own: [`crate::build_info::OTA_REPO_OWNER`]
-/// still names the upstream fork, whose releases carry a different feature
-/// set. The manual check in Settings > Software Update keeps working.
-pub const OTA_AUTO_CHECK_ENABLED: bool = false;
 /// Upper bound on the buffered release *list*: [`RELEASE_LIST_LENGTH`]
 /// releases. Measured on the OTA repository: 10 releases take about 43 KB,
 /// the newest ones (longer notes, three assets) about 5 KB each.
@@ -47,6 +38,48 @@ pub const MAX_RELEASE_LIST_BYTES: usize = 160 * 1024;
 pub const RELEASE_LIST_LENGTH: usize = 20;
 /// Where the channel chosen on the Software Update screen is kept.
 pub const UPDATE_CONFIG_PATH: &str = "/sdcard/System/UPDATE.TXT";
+/// The update a check found and nobody installed yet, so its label on the menu
+/// survives a restart. Only the version: installing always starts from a
+/// fresh check. FAT 8.3 name.
+pub const FOUND_UPDATE_PATH: &str = "/sdcard/System/UPDFOUND.TXT";
+
+/// The update kept in `path`, if it was found on `channel` and is still newer
+/// than `installed`.
+#[must_use]
+pub fn load_found_update(
+    path: impl AsRef<Path>,
+    channel: UpdateChannel,
+    installed: &str,
+) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let version = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key.trim() == "version").then(|| value.trim().to_string()))?;
+    (!version.is_empty()
+        && UpdateChannel::parse(&text) == Some(channel)
+        && is_update_available(installed, &version))
+    .then_some(version)
+}
+
+/// Keep `version`, found on `channel`, for [`load_found_update`], or forget
+/// what was kept.
+pub fn save_found_update(
+    path: impl AsRef<Path>,
+    channel: UpdateChannel,
+    version: Option<&str>,
+) -> io::Result<()> {
+    match version {
+        Some(version) => fs::write(
+            path,
+            format!("channel={}\nversion={version}\n", channel.marker()),
+        ),
+        None => match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+    }
+}
 
 /// Which releases the device updates from. Stable follows GitHub's latest
 /// release, which is never a pre-release. Beta follows the highest version
@@ -1284,6 +1317,29 @@ mod tests {
         assert_eq!(UpdateChannel::of_version("nightly"), UpdateChannel::Stable);
         assert_eq!(UpdateChannel::Stable.toggled(), UpdateChannel::Beta);
         assert_eq!(UpdateChannel::Beta.toggled(), UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn a_found_update_is_kept_for_its_channel_until_installed() {
+        let dir = std::env::temp_dir().join(format!("found-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("UPDFOUND.TXT");
+        let load = |channel, installed: &str| super::load_found_update(&path, channel, installed);
+        let beta = UpdateChannel::Beta;
+
+        assert_eq!(load(beta, "1.6.0-beta.6"), None);
+        super::save_found_update(&path, beta, Some("v1.6.0-beta.7")).unwrap();
+        assert_eq!(load(beta, "1.6.0-beta.6"), Some("v1.6.0-beta.7".into()));
+        // Installed meanwhile, or found on the other channel.
+        assert_eq!(load(beta, "1.6.0-beta.7"), None);
+        assert_eq!(load(UpdateChannel::Stable, "1.6.0-beta.6"), None);
+        super::save_found_update(&path, beta, None).unwrap();
+        assert_eq!(load(beta, "1.6.0-beta.6"), None);
+        // Forgetting twice is not an error.
+        super::save_found_update(&path, beta, None).unwrap();
+        std::fs::write(&path, "garbage").unwrap();
+        assert_eq!(load(beta, "1.6.0-beta.6"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

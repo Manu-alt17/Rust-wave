@@ -32,7 +32,8 @@ Power-key product behavior:
 
 ```text
 Short Power press   Standby: draw the sleep screen, then power off through
-                    the AXP2101 PMIC
+                    the AXP2101 PMIC or light-sleep (Display setting; always
+                    light sleep on external power)
 Long Power press    Open the display-maintenance menu
 Power press (off)   Turn the board back on and restore the retained route
 ~6 s Power hold     Hardware power-off by the PMIC itself
@@ -57,6 +58,9 @@ Wake watchdog   None. Until 1.6.0-beta.5 the PMIC watchdog was armed before
 State on wake   Full reboot, RAM lost, classified as
                 `BootCause::PmicPowerKeyOn`; Reader auto-resume and route
                 restore behave as after a deep-sleep wake
+USB cable       VBUS insertion powers the board on by itself. After a
+                firmware power-off the boot goes into standby, in light
+                sleep, showing the charge
 Fallback        If the marker cannot be written, or the power-off call
                 returns instead of cutting power, the board enters the MCU
                 deep sleep below

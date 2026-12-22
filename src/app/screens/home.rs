@@ -105,6 +105,7 @@ pub fn render_home(
             Point::new(x, y),
             entry,
             state.home_selected == index,
+            state.tile_has_notice(entry.route),
             state.display,
             locale,
         )?;

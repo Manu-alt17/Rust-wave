@@ -229,9 +229,11 @@ impl AutoSleep {
     }
 }
 
-/// How the device sleeps in standby. A trial setting (1.6.0-beta.6), to
-/// measure what each mode costs in battery before choosing one:
+/// How the device sleeps in standby on battery. On external power every mode
+/// is a light sleep (see [`crate::standby`]).
 ///
+/// - [`Self::Mixed`]: light sleep for a day, then power off: instant wakes in
+///   everyday use, and a device left in a drawer does not run down.
 /// - [`Self::PowerOff`]: the PMIC cuts every rail; the Power key turns the
 ///   board back on (a full boot). Draws almost nothing, but a wake with Back
 ///   (GPIO0, a strapping pin) held starts the ROM download mode.
@@ -246,8 +248,9 @@ impl AutoSleep {
 pub enum StandbyMode {
     #[default]
     PowerOff,
-    DeepSleep,
+    Mixed,
     LightSleep,
+    DeepSleep,
 }
 
 impl StandbyMode {
@@ -256,6 +259,8 @@ impl StandbyMode {
         match (self, locale) {
             (Self::PowerOff, Locale::English) => "Power off",
             (Self::PowerOff, Locale::Italian) => "Spegnimento",
+            (Self::Mixed, Locale::English) => "Mixed",
+            (Self::Mixed, Locale::Italian) => "Mista",
             (Self::DeepSleep, Locale::English) => "Deep sleep",
             (Self::DeepSleep, Locale::Italian) => "Sonno profondo",
             (Self::LightSleep, Locale::English) => "Light sleep",
@@ -267,6 +272,7 @@ impl StandbyMode {
     pub const fn marker(self) -> &'static str {
         match self {
             Self::PowerOff => "power-off",
+            Self::Mixed => "mixed",
             Self::DeepSleep => "deep-sleep",
             Self::LightSleep => "light-sleep",
         }
@@ -275,15 +281,17 @@ impl StandbyMode {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::PowerOff => Self::DeepSleep,
-            Self::DeepSleep => Self::LightSleep,
-            Self::LightSleep => Self::PowerOff,
+            Self::PowerOff => Self::Mixed,
+            Self::Mixed => Self::LightSleep,
+            Self::LightSleep => Self::DeepSleep,
+            Self::DeepSleep => Self::PowerOff,
         }
     }
 
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "power-off" => Ok(Self::PowerOff),
+            "mixed" => Ok(Self::Mixed),
             "deep-sleep" => Ok(Self::DeepSleep),
             "light-sleep" => Ok(Self::LightSleep),
             other => bail!("unsupported standby value {other:?}"),
@@ -521,8 +529,9 @@ mod tests {
         assert_eq!(parsed.standby, StandbyMode::PowerOff);
         let mut preferences = DisplayPreferences::default();
         for expected in [
-            StandbyMode::DeepSleep,
+            StandbyMode::Mixed,
             StandbyMode::LightSleep,
+            StandbyMode::DeepSleep,
             StandbyMode::PowerOff,
         ] {
             preferences.cycle_standby();

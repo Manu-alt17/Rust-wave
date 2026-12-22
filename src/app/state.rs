@@ -173,10 +173,15 @@ pub struct AppState {
     /// Selected row of the Software Update screen: `0` the action, `1` the
     /// channel.
     pub ota_action_selected: usize,
-    /// `true` after a first SELECT on "Install", awaiting a second one to
-    /// start the download. Moving the selection, leaving the screen or any
-    /// new check result disarms it.
-    pub ota_install_armed: bool,
+    /// The newer firmware the last check found, kept until it is installed or
+    /// a check says there is none: what labels as new the menu tiles that
+    /// lead to the update (see [`Self::tile_has_notice`]). Unlike `ota`, it
+    /// is restored at boot; the runtime owner in main.rs keeps it on the
+    /// card.
+    pub found_update: Option<String>,
+    /// The check under way was started by the device, not on the Update
+    /// screen: should it fail, nobody is told.
+    ota_check_in_background: bool,
     /// How far the firmware download has got while an update installs.
     pub ota_install_progress: Option<InstallProgress>,
     /// The bootloader in flash as it describes itself (`v5.5.1,
@@ -265,7 +270,8 @@ impl Default for AppState {
             ota: OtaCheckState::default(),
             ota_channel: UpdateChannel::of_version(FIRMWARE_VERSION),
             ota_action_selected: 0,
-            ota_install_armed: false,
+            found_update: None,
+            ota_check_in_background: false,
             ota_install_progress: None,
             installed_bootloader: None,
             ota_request: None,
@@ -481,11 +487,11 @@ impl AppState {
                 (ScreenRoute::DeviceInfo, _) => self.apply_device_info(event),
                 (ScreenRoute::OtaUpdate, ButtonEvent::Select) if self.ota_action_selected == 1 => {
                     self.note_select_press();
-                    self.ota_install_armed = false;
                     // Not while a check or an install is under way: its
                     // result belongs to the channel it was started for.
                     if self.ota.can_check() {
                         self.ota_channel = self.ota_channel.toggled();
+                        self.found_update = None;
                         self.ota_request = Some(OtaUiRequest::CheckNow);
                         self.ota = OtaCheckState::Checking;
                         self.ota_action_selected = 0;
@@ -494,11 +500,11 @@ impl AppState {
                 (ScreenRoute::OtaUpdate, ButtonEvent::Select) => {
                     self.note_select_press();
                     match &self.ota {
-                        // Installing takes two presses: the first only arms
-                        // it and the screen asks to confirm.
-                        OtaCheckState::UpdateAvailable { .. } if !self.ota_install_armed => {
-                            self.ota_install_armed = true;
-                        }
+                        // One press installs a firmware: the previous one
+                        // stays in the other slot, and comes back by itself
+                        // if the new one does not start. A bootloader has no
+                        // such way back and takes two: one downloads and
+                        // checks it, the next writes it.
                         OtaCheckState::UpdateAvailable {
                             version,
                             download_url,
@@ -508,7 +514,6 @@ impl AppState {
                                 download_url: download_url.clone(),
                             });
                             self.ota = OtaCheckState::Installing;
-                            self.ota_install_armed = false;
                         }
                         OtaCheckState::BootloaderAvailable { release, asset, .. } => {
                             self.ota_request = Some(OtaUiRequest::PrepareBootloader {
@@ -547,7 +552,6 @@ impl AppState {
                     // Two rows, so both directions move to the other one.
                     // The rocker only moves the selection: changing the
                     // channel takes a SELECT on its row.
-                    self.ota_install_armed = false;
                     if self.ota.can_check() {
                         self.ota_action_selected =
                             (self.ota_action_selected + 1) % OTA_ACTION_COUNT;
@@ -860,7 +864,9 @@ impl AppState {
                 }
                 if target == ScreenRoute::OtaUpdate {
                     self.ota_action_selected = 0;
-                    self.ota_install_armed = false;
+                    // Whoever opens the screen wants to see how a check
+                    // under way ends.
+                    self.ota_check_in_background = false;
                     self.request_ota_check_if_idle();
                 }
                 if target == ScreenRoute::Network {
@@ -1395,6 +1401,7 @@ impl AppState {
         let channel = UpdateChannel::of_version(FIRMWARE_VERSION);
         if self.ota_channel != channel {
             self.ota_channel = channel;
+            self.found_update = None;
             // What the last check found was for the other channel.
             if self.ota.can_check() {
                 self.ota = OtaCheckState::Idle;
@@ -1555,9 +1562,6 @@ impl AppState {
             }
             self.sync_orientation_for_active_route();
             return;
-        }
-        if self.router.current() == ScreenRoute::OtaUpdate {
-            self.ota_install_armed = false;
         }
         if self.router.current() == ScreenRoute::SleepPicker {
             self.sleep_picker.close();
@@ -1736,13 +1740,34 @@ impl AppState {
 
     /// Runtime owner in main.rs reports a completed check or install here.
     pub fn update_ota_state(&mut self, state: OtaCheckState) {
-        if self.ota != state {
-            self.ota_install_armed = false;
-        }
         if state != OtaCheckState::Installing {
             self.ota_install_progress = None;
         }
-        self.ota = state;
+        match &state {
+            OtaCheckState::UpdateAvailable { version, .. } => {
+                self.found_update = Some(version.clone());
+            }
+            // The firmware is the newest in both cases.
+            OtaCheckState::UpToDate | OtaCheckState::BootloaderAvailable { .. } => {
+                self.found_update = None;
+            }
+            _ => {}
+        }
+        let in_background = core::mem::take(&mut self.ota_check_in_background);
+        self.ota = if in_background && matches!(state, OtaCheckState::CheckFailed(_)) {
+            // As if it had not run: opening the Update screen checks again.
+            OtaCheckState::Idle
+        } else {
+            state
+        };
+    }
+
+    /// Whether a menu tile leading to `route` is labelled as new: the
+    /// tiles on the way to an update that waits to be installed.
+    #[must_use]
+    pub fn tile_has_notice(&self, route: ScreenRoute) -> bool {
+        self.found_update.is_some()
+            && matches!(route, ScreenRoute::Settings | ScreenRoute::OtaUpdate)
     }
 
     /// Kick off a background check the first time the Software Update
@@ -1755,18 +1780,24 @@ impl AppState {
         }
     }
 
-    /// Background periodic check from the main loop, distinct from the
-    /// button-driven request above: only starts one when nothing is already
-    /// in flight, and never overwrites an update the user hasn't acted on
-    /// yet or an install already underway.
-    pub fn request_ota_background_check(&mut self) {
-        if matches!(
+    /// Queue an update check the device decided on by itself, unless one is
+    /// running or an install is under way. Returns whether it was queued. An
+    /// update already found is looked for again: a newer one may be out.
+    pub fn request_ota_background_check(&mut self) -> bool {
+        let idle = matches!(
             self.ota,
-            OtaCheckState::Idle | OtaCheckState::UpToDate | OtaCheckState::CheckFailed(_)
-        ) {
+            OtaCheckState::Idle
+                | OtaCheckState::UpToDate
+                | OtaCheckState::CheckFailed(_)
+                | OtaCheckState::UpdateAvailable { .. }
+                | OtaCheckState::BootloaderAvailable { .. }
+        );
+        if idle {
             self.ota_request = Some(OtaUiRequest::CheckNow);
             self.ota = OtaCheckState::Checking;
+            self.ota_check_in_background = true;
         }
+        idle
     }
 
     /// Take a manually edited local wall-clock value, already converted into
@@ -2106,6 +2137,72 @@ mod tests {
         assert_eq!(state.take_ota_request(), Some(OtaUiRequest::CheckNow));
     }
 
+    fn update_available() -> crate::ota::OtaCheckState {
+        crate::ota::OtaCheckState::UpdateAvailable {
+            version: "v9.9.9".into(),
+            download_url: "https://example.com/s.bin".into(),
+        }
+    }
+
+    #[test]
+    fn one_select_installs_the_update() {
+        use crate::ota::{OtaCheckState, OtaUiRequest};
+
+        let mut state = AppState::default();
+        state.router.navigate_to(ScreenRoute::OtaUpdate);
+        state.update_ota_state(update_available());
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.ota, OtaCheckState::Installing);
+        assert_eq!(
+            state.take_ota_request(),
+            Some(OtaUiRequest::InstallNow {
+                version: "v9.9.9".into(),
+                download_url: "https://example.com/s.bin".into(),
+            })
+        );
+        // More presses while it installs do nothing.
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.take_ota_request(), None);
+    }
+
+    #[test]
+    fn an_update_found_marks_the_tiles_that_lead_to_it() {
+        use crate::ota::OtaCheckState;
+
+        let mut state = AppState::default();
+        assert!(!state.tile_has_notice(ScreenRoute::Settings));
+        state.update_ota_state(update_available());
+        assert!(state.tile_has_notice(ScreenRoute::Settings));
+        assert!(state.tile_has_notice(ScreenRoute::OtaUpdate));
+        assert!(!state.tile_has_notice(ScreenRoute::Library));
+        // A failed install does not make the update go away.
+        state.update_ota_state(OtaCheckState::InstallFailed("no network".into()));
+        assert!(state.tile_has_notice(ScreenRoute::Settings));
+        state.update_ota_state(OtaCheckState::UpToDate);
+        assert!(!state.tile_has_notice(ScreenRoute::Settings));
+        // What was found belongs to its channel.
+        state.update_ota_state(update_available());
+        state.router.navigate_to(ScreenRoute::OtaUpdate);
+        state.apply(ButtonEvent::Down);
+        state.apply(ButtonEvent::Select);
+        assert!(!state.tile_has_notice(ScreenRoute::Settings));
+    }
+
+    #[test]
+    fn a_failed_background_check_leaves_no_trace() {
+        use crate::ota::{OtaCheckState, OtaUiRequest};
+
+        let failed = || OtaCheckState::CheckFailed("timeout".into());
+        let mut state = AppState::default();
+        state.request_ota_background_check();
+        assert_eq!(state.take_ota_request(), Some(OtaUiRequest::CheckNow));
+        state.update_ota_state(failed());
+        assert_eq!(state.ota, OtaCheckState::Idle);
+        // One asked for on the screen says why.
+        state.update_ota_state(failed());
+        assert_eq!(state.ota, failed());
+    }
+
     /// The book-actions overlay open on a book whose file is not there, with
     /// "Delete Book" selected.
     fn state_on_delete_book() -> AppState {
@@ -2154,43 +2251,6 @@ mod tests {
         assert!(state.reader.book_actions_error.is_some());
         assert!(!state.reader.book_delete_armed);
         assert!(state.reader.book_actions_target.is_some());
-    }
-
-    #[test]
-    fn installing_an_update_takes_a_second_select() {
-        use crate::ota::{OtaCheckState, OtaUiRequest};
-
-        let available = OtaCheckState::UpdateAvailable {
-            version: "v1.4.9".into(),
-            download_url: "https://example.com/s.bin".into(),
-        };
-        let mut state = AppState::default();
-        state.router.navigate_to(ScreenRoute::OtaUpdate);
-        state.ota = available.clone();
-        state.apply(ButtonEvent::Select);
-        assert!(state.ota_install_armed);
-        assert_eq!(state.ota, available);
-        assert_eq!(state.take_ota_request(), None);
-        // Moving the selection disarms it.
-        state.apply(ButtonEvent::Down);
-        assert!(!state.ota_install_armed);
-        state.apply(ButtonEvent::Up);
-        state.apply(ButtonEvent::Select);
-        assert!(state.ota_install_armed);
-        // So does leaving the screen.
-        state.back();
-        assert!(!state.ota_install_armed);
-        state.router.navigate_to(ScreenRoute::OtaUpdate);
-        state.apply(ButtonEvent::Select);
-        state.apply(ButtonEvent::Select);
-        assert_eq!(state.ota, OtaCheckState::Installing);
-        assert_eq!(
-            state.take_ota_request(),
-            Some(OtaUiRequest::InstallNow {
-                version: "v1.4.9".into(),
-                download_url: "https://example.com/s.bin".into(),
-            })
-        );
     }
 
     #[test]

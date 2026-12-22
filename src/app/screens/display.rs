@@ -85,8 +85,8 @@ pub fn render_display(
             preferences.standby.label_i18n(locale),
             t(
                 locale,
-                "Trial. Power off: uses the least, wakes with Power. Deep sleep: wakes only with the centre key. Light sleep: wakes with Power at once, uses more. Leave it unplugged overnight to compare.",
-                "Prova. Spegnimento: consuma meno, si accende con Power. Sonno profondo: si sveglia solo col tasto centrale. Sonno leggero: si sveglia subito con Power, consuma di più. Lascialo scollegato una notte per confrontarle.",
+                "Mixed: light sleep, then power off after 24 hours. Light sleep: wakes at once. Power off: uses the least. Deep sleep: wakes only with the centre key. On the charger it is always light sleep.",
+                "Mista: sonno leggero, poi spegnimento dopo 24 ore. Sonno leggero: si sveglia subito. Spegnimento: consuma meno. Sonno profondo: si sveglia solo col tasto centrale. In carica è sempre sonno leggero.",
             ),
         ),
     ];

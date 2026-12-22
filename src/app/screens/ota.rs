@@ -211,19 +211,11 @@ fn status_text(state: &AppState) -> StatusText<'_> {
         OtaCheckState::UpdateAvailable { version, .. } => StatusText {
             heading: t(locale, "Update available", "Aggiornamento disponibile"),
             field: Some((t(locale, "New version", "Nuova versione"), version.as_str())),
-            paragraph: if state.ota_install_armed {
-                t(
-                    locale,
-                    "Press SELECT again to install. Do not power off the device meanwhile.",
-                    "Premi di nuovo SELECT per installare. Non spegnere il dispositivo nel frattempo.",
-                )
-            } else {
-                t(
-                    locale,
-                    "Installing downloads the new firmware, writes it and restarts the device.",
-                    "L'installazione scarica il nuovo firmware, lo scrive e riavvia il dispositivo.",
-                )
-            }
+            paragraph: t(
+                locale,
+                "SELECT downloads the new firmware, writes it and restarts the device. Do not power it off meanwhile.",
+                "SELECT scarica il nuovo firmware, lo scrive e riavvia il dispositivo. Non spegnerlo nel frattempo.",
+            )
             .to_string(),
         },
         OtaCheckState::CheckFailed(error) => {
@@ -320,9 +312,6 @@ fn action_label(state: &AppState) -> Option<String> {
         return None;
     }
     Some(match &state.ota {
-        OtaCheckState::UpdateAvailable { .. } if state.ota_install_armed => {
-            t(locale, "Confirm: install now", "Conferma: installa ora").to_string()
-        }
         OtaCheckState::UpdateAvailable { version, .. } => {
             format!("{} {version}", t(locale, "Install", "Installa"))
         }

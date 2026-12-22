@@ -13,10 +13,11 @@ use embedded_graphics::{
 
 use crate::{
     app::{
-        display::DisplayPreferences,
+        display::{DisplayPreferences, UiFontSize},
+        i18n::t,
         menu::MenuEntry,
         router::ScreenRoute,
-        typography::{Text, UiTextRole},
+        typography::{style_for, Text, UiTextRole},
         widgets::tile_icons::{TileIcon, TILE_ICON_SIZE},
     },
     orientation::OrientedFrameBuffer,
@@ -31,13 +32,6 @@ pub const TILE_GAP_Y: i32 = 20;
 /// Corner radius applied to every tile's border, matching the reference
 /// mock's softened card look (the shell otherwise draws square corners).
 const TILE_CORNER_RADIUS: Size = Size::new(16, 16);
-/// Size of the small filled square drawn in the selected tile's top-right
-/// corner, echoing the reference mock's selection indicator.
-const SELECTION_DOT_SIZE: Size = Size::new(10, 10);
-/// Inset of the selection dot from the tile's top and right edges. Kept
-/// clear of `TILE_CORNER_RADIUS` so the dot never overlaps the rounded
-/// corner.
-const SELECTION_DOT_INSET: i32 = 18;
 
 /// Footprint of a compact Home-grid tile, used once the Home dashboard grew
 /// a Continue Reading card and an Oggi/Streak summary row above the grid and
@@ -54,15 +48,24 @@ const TILE_ICON_TOP_INSET: i32 = 30;
 /// the glyph's box.
 const TILE_LABEL_BASELINE_INSET: i32 = TILE_ICON_TOP_INSET + TILE_ICON_SIZE as i32 + 22;
 
+/// Height of the notice label (see [`draw_notice_label`]).
+const NOTICE_HEIGHT: i32 = 24;
+/// Space between the notice's word and the label's round ends.
+const NOTICE_PAD_X: i32 = 11;
+/// White kept between the label and the tile's border it interrupts.
+const NOTICE_GAP: i32 = 4;
+
 /// Compact icon + title tile shared by the Home dashboard's grid (which also
 /// carries a Continue Reading card and an Oggi/Streak row above it, hence the
 /// smaller footprint) and the Settings grid
-/// (`screens::category::render_tile_grid`).
+/// (`screens::category::render_tile_grid`). With `notice`, a label on
+/// the top border says there is something new behind the tile.
 pub fn draw_home_tile_compact(
     display: &mut OrientedFrameBuffer<'_>,
     top_left: Point,
     entry: MenuEntry,
     selected: bool,
+    notice: bool,
     preferences: DisplayPreferences,
     locale: Locale,
 ) -> Result<(), Infallible> {
@@ -74,7 +77,56 @@ pub fn draw_home_tile_compact(
         selected,
         preferences,
         route_icon(entry.route),
+    )?;
+    if notice {
+        draw_notice_label(display, top_left, locale)?;
+    }
+    Ok(())
+}
+
+/// Where the notice label of a compact tile goes: centered on the middle of
+/// the tile's top border, as wide as its word.
+fn notice_bounds(top_left: Point, text_width: i32) -> Rectangle {
+    let width = text_width + 2 * NOTICE_PAD_X;
+    Rectangle::new(
+        Point::new(
+            top_left.x + (COMPACT_TILE_SIZE.width as i32 - width) / 2,
+            top_left.y - NOTICE_HEIGHT / 2,
+        ),
+        Size::new(width as u32, NOTICE_HEIGHT as u32),
     )
+}
+
+/// "NEW", white on a black label across the tile's top border. The same size
+/// at every text size: the space above the tile does not grow with it.
+fn draw_notice_label(
+    display: &mut OrientedFrameBuffer<'_>,
+    top_left: Point,
+    locale: Locale,
+) -> Result<(), Infallible> {
+    let word = t(locale, "NEW", "NUOVO");
+    let style = style_for(UiFontSize::Compact, UiTextRole::Heading, BinaryColor::Off);
+    let text_width = style.text_width(word);
+    let bounds = notice_bounds(top_left, text_width);
+    Rectangle::new(
+        bounds.top_left - Point::new(NOTICE_GAP, 0),
+        bounds.size + Size::new(2 * NOTICE_GAP as u32, 0),
+    )
+    .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+    .draw(display)?;
+    let radius = NOTICE_HEIGHT as u32 / 2;
+    RoundedRectangle::with_equal_corners(bounds, Size::new(radius, radius))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+        .draw(display)?;
+    let (ink_top, ink_bottom) = style.text_ink_bounds(word);
+    let baseline = bounds.top_left.y + (NOTICE_HEIGHT - (ink_bottom - ink_top)) / 2 - ink_top;
+    Text::new(
+        word,
+        Point::new(bounds.top_left.x + NOTICE_PAD_X, baseline),
+        style,
+    )
+    .draw(display)?;
+    Ok(())
 }
 
 /// Same card, icon and title layout as [`draw_home_tile_compact`], for menus
@@ -142,7 +194,7 @@ fn draw_tile_with(
 /// Rounded bordered card shared by [`draw_home_tile`] and
 /// [`draw_home_tile_compact`], parameterized on the tile footprint so the two
 /// callers can size their grid differently while sharing the same
-/// border/selection-dot drawing.
+/// border drawing.
 fn draw_tile_frame(
     display: &mut OrientedFrameBuffer<'_>,
     top_left: Point,
@@ -160,18 +212,6 @@ fn draw_tile_frame(
     )
     .into_styled(border)
     .draw(display)?;
-
-    if selected {
-        let dot_top_left = Point::new(
-            top_left.x + tile_size.width as i32
-                - SELECTION_DOT_INSET
-                - SELECTION_DOT_SIZE.width as i32,
-            top_left.y + SELECTION_DOT_INSET,
-        );
-        Rectangle::new(dot_top_left, SELECTION_DOT_SIZE)
-            .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
-            .draw(display)?;
-    }
     Ok(())
 }
 
@@ -381,6 +421,67 @@ mod tests {
                     "({x}, {y})"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use embedded_graphics::{pixelcolor::BinaryColor, prelude::Point};
+
+    use super::{draw_home_tile_compact, notice_bounds};
+    use crate::{
+        app::{
+            display::{DisplayPreferences, UiFontSize},
+            menu::home_entries,
+            typography::{style_for, UiTextRole},
+        },
+        framebuffer::FrameBuffer,
+        orientation::{DisplayOrientation, OrientedFrameBuffer},
+        regional::Locale,
+    };
+
+    #[test]
+    fn the_notice_word_sits_in_the_middle_of_its_label() {
+        for (locale, word) in [(Locale::Italian, "NUOVO"), (Locale::English, "NEW")] {
+            let mut frame = FrameBuffer::new_white();
+            let corner = Point::new(172, 560);
+            draw_home_tile_compact(
+                &mut OrientedFrameBuffer::new(&mut frame, DisplayOrientation::Portrait),
+                corner,
+                home_entries()[0],
+                true,
+                true,
+                DisplayPreferences::default(),
+                locale,
+            )
+            .unwrap();
+            let style = style_for(UiFontSize::Compact, UiTextRole::Heading, BinaryColor::Off);
+            let bounds = notice_bounds(corner, style.text_width(word));
+            let (left, top) = (bounds.top_left.x, bounds.top_left.y);
+            let (width, height) = (bounds.size.width as i32, bounds.size.height as i32);
+            // The round ends are white in their corners: look between them.
+            let (mut x0, mut x1, mut y0, mut y1) = (width, 0, height, 0);
+            for y in 0..height {
+                for x in height / 2 - 4..width - height / 2 + 4 {
+                    let native = DisplayOrientation::Portrait
+                        .map_logical_to_native(Point::new(left + x, top + y))
+                        .unwrap();
+                    if (4..height - 4).contains(&y) && frame.is_black(native) == Some(false) {
+                        (x0, x1) = (x0.min(x), x1.max(x + 1));
+                        (y0, y1) = (y0.min(y), y1.max(y + 1));
+                    }
+                }
+            }
+            assert!(x1 > x0 && y1 > y0, "{word} is drawn");
+            assert!(
+                (x0 - (width - x1)).abs() <= 2,
+                "{word}: {x0} {x1} of {width}"
+            );
+            assert!(
+                (y0 - (height - y1)).abs() <= 1,
+                "{word}: {y0} {y1} of {height}"
+            );
         }
     }
 }

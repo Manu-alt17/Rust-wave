@@ -1,6 +1,6 @@
 # Rustmix Wave user guide
 
-This guide describes version 1.6.0-beta.6, published on the `beta` branch on top of 1.5.1, the stable release from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
+This guide describes version 1.6.0-beta.7, published on the `beta` branch on top of 1.5.1, the stable release from `feature/ota-update` and on the `beta` branch: Rustmix Wave v1.4.8 merged with the E-ink firmware, on the Waveshare ESP32-S3 3.97-inch e-paper board. The interface speaks Italian by default (Settings → Lingua switches to English); screen labels below are given in Italian with the English wording in parentheses.
 
 Images named `rendered-*.png` are drawn by the firmware's own renderer and match the panel pixel for pixel; the `*.jpg` photographs predate the merge. See [`screenshots/README.md`](../screenshots/README.md).
 
@@ -12,7 +12,7 @@ Images named `rendered-*.png` are drawn by the firmware's own renderer and match
 | Rocker press (SELECT) | Open the selected item or run the selected action |
 | Hold SELECT | Contextual menu: book actions in the Library, the options of a Reader page, the audiobook player menu |
 | BOOT | Back |
-| Power, short press | Standby: the sleep screen is drawn, then the PMIC powers the board off. Press Power again to turn it back on where you left off |
+| Power, short press | Standby: the sleep screen is drawn, then the device powers off or sleeps, as set in Settings → Schermo. Press Power again to go on where you left off |
 | Power, long press | Display maintenance menu: **Clear ghosting now** runs a full refresh |
 
 The footer of each screen repeats the controls that apply there.
@@ -206,7 +206,9 @@ The sleep screen is what stays on the glass during standby: the images in the `W
 
 Rete lists the connection state and four actions. **Configura da telefono** opens the portal of section 6. **Reti salvate** lists the saved networks, the connected one marked: SELECT on a network opens a menu to connect to it or forget it. If it cannot be joined, the Network screen says so and the device goes back to the saved networks by itself. **Riprova connessione** tries the saved networks again, and **Dettagli** shows the time synchronization and the last error.
 
-Update shows the installed version and the channel. **Stabile** follows the latest stable release; **Beta** the highest version among the recent releases, pre-releases included, so a newer stable release reaches it too. UP and DOWN move between the action and the channel: SELECT on the channel switches it and checks; SELECT on the action checks again, or installs the update found, after a second SELECT to confirm. This firmware is a beta (`1.6.0-beta.1`): it follows Beta until the channel is changed, and the choice is kept in `System/UPDATE.TXT`. Back on Stable the device never installs an older firmware: it waits for a stable release newer than the one it runs.
+Update shows the installed version and the channel. **Stabile** follows the latest stable release; **Beta** the highest version among the recent releases, pre-releases included, so a newer stable release reaches it too. UP and DOWN move between the action and the channel: SELECT on the channel switches it and checks; SELECT on the action checks again, or installs the update found, at once: the firmware in use stays in memory and comes back by itself should the new one not start. This firmware is a beta (`1.6.0-beta.7`): it follows Beta until the channel is changed, and the choice is kept in `System/UPDATE.TXT`. Back on Stable the device never installs an older firmware: it waits for a stable release newer than the one it runs.
+
+The device looks for updates by itself only while it is charging, once an hour, awake or in standby, joining a saved Wi-Fi network. It never installs one by itself: a **NUOVO** (NEW) label appears on **Opzioni** in Home and on **Aggiorna** in there, until the update is installed.
 
 While an update downloads, the screen shows a bar with the percentage and the megabytes received, redrawn every 10%.
 
@@ -226,16 +228,18 @@ When done, eject the disk on the computer, then press any key on the device, BOO
 
 ## 10. Standby and power
 
-- **Power, short press**: standby. The sleep screen is drawn and the board powers off; Power turns it back on where you left off.
+- **Power, short press**: standby. The sleep screen is drawn, with the battery percentage in the bottom right corner, and the device sleeps as **Modalità standby** says; Power brings it back where you left off.
 - **Automatic standby**: see Settings → Schermo.
-- **Power, long press**: a menu to clear ghosting with a full refresh (the display also runs one by itself every 50 partial refreshes) and to restart the device (**Riavvia**), which saves the reading and listening positions first. There is no separate "power off": standby already cuts the power.
+- **Power, long press**: a menu to clear ghosting with a full refresh (the display also runs one by itself every 50 partial refreshes) and to restart the device (**Riavvia**), which saves the reading and listening positions first. There is no separate "power off": standby with **Spegnimento** already cuts the power.
 - Holding Power for about 6 seconds cuts the power in hardware, like on any device with a PMIC.
-- **Modalità standby** (Standby mode), in Settings → Schermo, is a trial in this beta, to measure what each way of sleeping costs in battery:
-  - **Spegnimento** (Power off, the default): the PMIC cuts the power, as above. Uses the least.
-  - **Sonno profondo** (Deep sleep): the chip's own deep sleep, the PMIC stays on. Only the **centre key** wakes it: the Power key reaches the chip on a pin deep sleep cannot listen to. Pressing Power does nothing.
-  - **Sonno leggero** (Light sleep): the chip pauses with everything kept in memory, and **Power** wakes it at once, where it was. Not a restart, so Back cannot start the programming mode below. Uses more than the other two: how much is what the trial measures.
-
-  Every wake after a standby writes a line to `System/STANDBY.LOG`: the mode, how long it slept, and the battery voltage and percentage before and after. To compare, leave the device **unplugged** (on USB the battery charges and the numbers mean nothing) for a night in each mode, and send the file.
+- **Modalità standby** (Standby mode), in Settings → Schermo, is how the device sleeps on battery:
+  - **Spegnimento** (Power off, the default): the PMIC cuts the power. Uses the least; every wake is a start.
+  - **Mista** (Mixed): light sleep for the first 24 hours, then power off. Wakes at once in everyday use, and does not run down when left alone for weeks.
+  - **Sonno leggero** (Light sleep): the chip pauses with everything kept in memory, and Power wakes it at once, where it was. Measured on one device: 4% of the battery in 18 hours, which makes two to three weeks.
+  - **Sonno profondo** (Deep sleep): the chip's own deep sleep. Only the **centre key** wakes it: the Power key reaches the chip on a pin deep sleep cannot listen to.
+- **On the charger** standby is always a light sleep, whatever the mode. The percentage on the sleep screen follows the charge, every 5 points, without a flash. A device that was off and gets the cable turns on and goes straight to this standby; one in use is not disturbed. Once the cable is out, Mista counts its 24 hours from then, and Spegnimento and Sonno profondo take over after a minute. In Sonno profondo the cable is noticed only at the next wake.
+- After a power-off the percentage on the sleep screen stays the last one drawn.
+- Every wake after a standby writes a line to `System/STANDBY.LOG`: the mode, how long it slept, and the battery voltage and percentage before and after.
 - Wake the device with **Power alone**. Back is also the chip's "programming" key: held while the power comes back, the chip waits for a firmware over the cable instead of starting, and the screen stays on the sleep image. If that happens, hold Power for about 6 seconds, then press it again. Standby itself waits for Back to be released before cutting the power, so pressing the two keys together to enter standby is safe.
 
 ## 11. Screenshot index
