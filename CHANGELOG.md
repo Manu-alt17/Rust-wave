@@ -5,6 +5,7 @@
 - **Settings → Schermo → Modalità standby → Mista**: light sleep for 24 hours, then power off. Light sleep measured 4% of the battery in 18 hours on one device: instant wakes in everyday use, and a device left in a drawer does not run down. Power off stays the default.
 - **The sleep screen shows the battery**, in the bottom right corner. In light sleep it is kept up to date with a partial refresh, without a flash: at every point lost on battery, every 5 points while charging, and when the cable goes in or out.
 - **On the charger, standby is always a light sleep.** Plugging the cable into a device that was off used to switch it straight back off; now it goes into standby and shows the charge, on the same sleep image and without a flash. Once the cable is out, Mista starts its 24 hours over and the other modes take over after a minute. A device in use is not disturbed by the cable.
+- **On a computer the serial port works in standby too**: a firmware can be loaded without waking the device first.
 - **Updates are looked for only while charging, once an hour**, awake or in standby, over a saved Wi-Fi network. Nothing is installed by itself: a **NUOVO** label marks Opzioni in Home and Aggiorna in there, and stays across restarts until the update is installed. Home no longer jumps to the Update screen.
 - **One SELECT installs a firmware update**; the previous firmware comes back by itself if the new one does not start. A bootloader still takes two.
 - The small black square on the selected tile is gone: the thick border says it already.

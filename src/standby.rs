@@ -23,6 +23,10 @@ pub const MIXED_POWER_OFF_SECONDS: u64 = 24 * 60 * 60;
 pub const UNPLUGGED_POWER_OFF_SECONDS: u64 = 60;
 /// How often updates are looked for on external power.
 pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long the chip stays awake after a look at the battery on external
+/// power, for a computer on the other end of the cable to find the serial
+/// port, which light sleep switches off.
+pub const USB_HOST_WAIT: Duration = Duration::from_secs(2);
 /// While charging the figure is drawn again every this many points; on
 /// battery, where it moves a point in hours, at every point.
 const CHARGING_BADGE_STEP: u8 = 5;
@@ -72,6 +76,14 @@ pub const fn stays_in_light_sleep(mode: StandbyMode, external: bool) -> bool {
 #[must_use]
 pub fn update_check_due(external: bool, since_last: Option<Duration>) -> bool {
     external && since_last.map_or(true, |elapsed| elapsed >= UPDATE_CHECK_INTERVAL)
+}
+
+/// Whether the chip has to stay awake for the USB serial port: a computer is
+/// using it, or may be about to find it. On a charger, which never answers,
+/// that is only [`USB_HOST_WAIT`] after each look at the battery.
+#[must_use]
+pub fn stays_awake_for_usb(external: bool, host: bool, since_look: Option<Duration>) -> bool {
+    external && (host || since_look.map_or(true, |elapsed| elapsed < USB_HOST_WAIT))
 }
 
 /// One light-sleep standby, from entry to wake or power-off.
@@ -126,8 +138,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        stays_in_light_sleep, update_check_due, BatteryBadge, StandbyPolicy,
-        MIXED_POWER_OFF_SECONDS, UNPLUGGED_POWER_OFF_SECONDS,
+        stays_awake_for_usb, stays_in_light_sleep, update_check_due, BatteryBadge, StandbyPolicy,
+        MIXED_POWER_OFF_SECONDS, UNPLUGGED_POWER_OFF_SECONDS, USB_HOST_WAIT,
     };
     use crate::app::display::StandbyMode;
 
@@ -156,6 +168,16 @@ mod tests {
         assert!(stays_in_light_sleep(StandbyMode::LightSleep, false));
         assert!(!stays_in_light_sleep(StandbyMode::PowerOff, false));
         assert!(!stays_in_light_sleep(StandbyMode::DeepSleep, false));
+    }
+
+    #[test]
+    fn a_computer_keeps_the_serial_port_awake_and_a_charger_does_not() {
+        assert!(stays_awake_for_usb(true, true, Some(10 * USB_HOST_WAIT)));
+        assert!(stays_awake_for_usb(true, false, None));
+        assert!(stays_awake_for_usb(true, false, Some(USB_HOST_WAIT / 2)));
+        assert!(!stays_awake_for_usb(true, false, Some(USB_HOST_WAIT)));
+        assert!(!stays_awake_for_usb(false, true, None));
+        assert!(!stays_awake_for_usb(false, false, None));
     }
 
     #[test]

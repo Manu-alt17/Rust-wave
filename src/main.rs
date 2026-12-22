@@ -115,7 +115,10 @@ mod firmware {
         sleep_mode::{SleepModeState, SleepWakeCause},
         sleep_network::SleepNetworkState,
         sleep_tutorial::compose_no_wallpaper_frame,
-        standby::{stays_in_light_sleep, update_check_due, BatteryBadge, StandbyPolicy},
+        standby::{
+            stays_awake_for_usb, stays_in_light_sleep, update_check_due, BatteryBadge,
+            StandbyPolicy,
+        },
         storage::{
             StorageBrowser, StorageSnapshot, SDMMC_COMMAND_TIMEOUT_MS, SDMMC_STABLE_SPEED_KHZ,
             SD_MOUNT_POINT, STORAGE_IO_RETRY_ATTEMPTS,
@@ -1633,6 +1636,7 @@ mod firmware {
         const PANEL_ANALOG_IDLE_OFF_MS: u32 = 1_500;
         const INPUT_TIMING_LINES_PER_TICK: usize = 6;
         let mut light_sleep_guard = LightSleepGuard::new();
+        let mut usb_wait_guard = RemotePowerGuard::new();
         // During an update's first boot: a sign of life every couple of
         // seconds in the trail, so a crash between two steps is placed too.
         let mut last_trial_mark = Instant::now();
@@ -2428,7 +2432,18 @@ mod firmware {
                         );
                     }
                 }
+                let usb_host = unsafe { sys::usb_serial_jtag_is_connected() };
+                let awake_for_usb = stays_awake_for_usb(
+                    state.battery_charging(),
+                    usb_host,
+                    standby.looked.map(|at| at.elapsed()),
+                );
+                // Without a host the port has no clock once the CPU slows
+                // down, and could not be found. With one, ESP-IDF keeps it
+                // running (`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION`).
+                usb_wait_guard.set(false, awake_for_usb && !usb_host, false, false);
                 if power_key_available
+                    && !awake_for_usb
                     && !standby.unavailable
                     && standby.network_since.is_none()
                     && ota_check_in_flight.is_none()
@@ -3707,6 +3722,9 @@ mod firmware {
             // does not support across light sleep (opening Upload with no
             // Wi-Fi configured hung the device in the field).
             light_sleep_guard.set(needs_fast_tick);
+            if light_standby.is_none() {
+                usb_wait_guard.set(false, false, false, false);
+            }
             if !first_loop_idle_marked {
                 boot_profile::mark("first-loop-iteration-done");
                 first_loop_idle_marked = true;
