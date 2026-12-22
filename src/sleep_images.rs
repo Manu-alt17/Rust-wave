@@ -23,6 +23,24 @@ pub const SLEEP_IMAGE_DIRECTORY: &str = "/sdcard/Wallpapers";
 /// It is also the image the "fixed" sleep screen keeps showing: choosing a
 /// fixed wallpaper writes its name here, and nothing advances it.
 pub const SLEEP_IMAGE_CURSOR_PATH: &str = "/sdcard/System/SLEEPIDX.TXT";
+/// The sleep screen a power-off left on the glass, as panel bytes.
+pub const SLEEP_SCREEN_PATH: &str = "/sdcard/System/SLEEPSCR.BIN";
+
+/// Keep what is on the glass across a power-off, so that a start by the
+/// charging cable can change the battery figure alone. A failed save leaves
+/// no file: an older screen would not match the glass.
+pub fn save_sleep_screen(path: &Path, frame: &FrameBuffer) -> std::io::Result<()> {
+    let saved = std::fs::write(path, frame.as_bytes());
+    if saved.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    saved
+}
+
+/// The screen kept by [`save_sleep_screen`], if it is there and whole.
+pub fn load_sleep_screen(path: &Path) -> Option<FrameBuffer> {
+    FrameBuffer::from_native_bytes(std::fs::read(path).ok()?).ok()
+}
 /// Bounded number of files examined on each entry to sleep mode.
 pub const MAX_SLEEP_IMAGE_CANDIDATES: usize = 32;
 const BMP_FILE_HEADER_BYTES: usize = 14;
@@ -869,5 +887,24 @@ mod tests {
         assert_eq!(frame.as_bytes().len(), FRAMEBUFFER_SIZE);
         assert_eq!(frame.as_bytes()[0], 0x7F);
         assert!(frame.as_bytes()[1..].iter().all(|byte| *byte == 0xFF));
+    }
+
+    #[test]
+    fn the_kept_sleep_screen_comes_back_whole_or_not_at_all() {
+        use super::{load_sleep_screen, save_sleep_screen};
+        use crate::framebuffer::FrameBuffer;
+        let path = std::env::temp_dir().join(format!("sleepscr-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(load_sleep_screen(&path).is_none());
+        let mut frame = FrameBuffer::new_white();
+        frame.invert();
+        save_sleep_screen(&path, &frame).unwrap();
+        assert_eq!(
+            load_sleep_screen(&path).unwrap().as_bytes(),
+            frame.as_bytes()
+        );
+        std::fs::write(&path, &frame.as_bytes()[..100]).unwrap();
+        assert!(load_sleep_screen(&path).is_none());
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -108,7 +108,10 @@ mod firmware {
         shared_i2c::SharedI2cBus,
         sleep_badge::draw_battery_badge,
         sleep_cover::{compose_cover_sleep_frame, SLEEP_COVER_HEIGHT, SLEEP_COVER_WIDTH},
-        sleep_images::{SleepImageCatalog, SleepImageSelection, SLEEP_IMAGE_DIRECTORY},
+        sleep_images::{
+            load_sleep_screen, save_sleep_screen, SleepImageCatalog, SleepImageSelection,
+            SLEEP_IMAGE_DIRECTORY, SLEEP_SCREEN_PATH,
+        },
         sleep_mode::{SleepModeState, SleepWakeCause},
         sleep_network::SleepNetworkState,
         sleep_tutorial::compose_no_wallpaper_frame,
@@ -1279,8 +1282,8 @@ mod firmware {
         // has), so a press between this paint and then is queued, not
         // dropped or silently ignored.
         if cable_boot {
-            // The glass keeps the sleep screen it has until the standby
-            // below draws its own. What the battery lost while off is read
+            // The glass keeps the sleep screen it has: the standby below
+            // only changes the battery figure on it. What the battery lost while off is read
             // now, before the charge covers it.
             let slept_seconds = std::fs::read_to_string(SLEEP_TIMESTAMP_PATH)
                 .ok()
@@ -1736,6 +1739,7 @@ mod firmware {
                 &mut misc_power,
                 &mut audio_suspended_for_reading,
                 &mut reading_stats_tracker,
+                load_sleep_screen(std::path::Path::new(SLEEP_SCREEN_PATH)),
             )?;
         }
         loop {
@@ -2294,6 +2298,7 @@ mod firmware {
                                 &mut misc_power,
                                 &mut audio_suspended_for_reading,
                                 &mut reading_stats_tracker,
+                                None,
                             )?;
                         }
                     }
@@ -2387,7 +2392,7 @@ mod firmware {
                                 "rustmix-wave=sleep-entry method={} after-light-sleep-s={slept}",
                                 off.marker()
                             ));
-                            power_down(&mut misc_power, off);
+                            power_down(&mut misc_power, off, &frame);
                             // Still here: neither way of switching off worked.
                             standby.policy.note_power_off_failed();
                             standby.unavailable = !power_key_available;
@@ -2509,6 +2514,7 @@ mod firmware {
                     &mut misc_power,
                     &mut audio_suspended_for_reading,
                     &mut reading_stats_tracker,
+                    None,
                 )?;
             }
 
@@ -4478,7 +4484,7 @@ mod firmware {
     /// ([`StandbyMode::PowerOff`]) or, for any other mode and when that does
     /// not work, put the chip in deep sleep. Everything worth keeping must
     /// be on the card. Returns only if neither worked.
-    fn power_down<I2C>(misc_power: &mut Axp2101<I2C>, standby: StandbyMode)
+    fn power_down<I2C>(misc_power: &mut Axp2101<I2C>, standby: StandbyMode, on_glass: &FrameBuffer)
     where
         I2C: embedded_hal::i2c::I2c,
         I2C::Error: core::fmt::Debug,
@@ -4491,6 +4497,11 @@ mod firmware {
         // only once Back is up.
         wait_for_back_release();
         if standby == StandbyMode::PowerOff {
+            // For the cable: see `cable_boot`.
+            if let Err(error) = save_sleep_screen(std::path::Path::new(SLEEP_SCREEN_PATH), on_glass)
+            {
+                warn!("rustmix-wave=sleep-screen status=save-failed error={error}");
+            }
             let _ = misc_power.write_lifecycle_stage(power::LifecycleStage::SleepMarkerPending);
         }
         let pmic_shutdown_attempted = standby == StandbyMode::PowerOff
@@ -4590,6 +4601,7 @@ mod firmware {
         misc_power: &mut Axp2101<PmicI2c>,
         audio_suspended_for_reading: &mut bool,
         reading_stats_tracker: &mut ReadingStatsTracker,
+        on_glass: Option<FrameBuffer>,
     ) -> Result<Option<LightStandby>>
     where
         SPI: embedded_hal::spi::SpiBus<u8>,
@@ -4619,22 +4631,35 @@ mod firmware {
         // confirmation the command was received; making them wait through
         // network suspend first defeats that.
         let restore_route = state.power_key_sleep_restore_route();
-        let (mut sleep_frame, sleep_label) =
-            select_sleep_frame(state, sleep_images, restore_route.is_reader_active());
         state.update_board_snapshot(board_services.read_light_snapshot());
         let badge = battery_badge(state);
-        draw_battery_badge(&mut sleep_frame, badge);
         if !state.panel_awake {
             panel.initialize()?;
             state.panel_awake = true;
         }
-        *frame = sleep_frame;
-        panel.show_base(frame.as_bytes())?;
-        panel_refresh.reset_after_external_global(PanelGlobalReason::SleepImage);
-        sync_panel_refresh_diagnostics(state, &*panel_refresh);
-        info!(
-            "rustmix-wave=panel-refresh plan=global-base reason=sleep-image transport=global-base"
-        );
+        let sleep_label = if let Some(on_glass) = on_glass {
+            // The sleep screen of before the power-off is still on the
+            // glass: only the battery figure changes, without a flash and
+            // without moving on to the next wallpaper.
+            *frame = on_glass;
+            panel.load_base_silent(frame.as_bytes())?;
+            draw_battery_badge(frame, badge);
+            panel.show_partial_fullscreen(frame.as_bytes())?;
+            info!("rustmix-wave=panel-refresh plan=partial reason=sleep-image-kept");
+            "kept".into()
+        } else {
+            let (mut sleep_frame, sleep_label) =
+                select_sleep_frame(state, sleep_images, restore_route.is_reader_active());
+            draw_battery_badge(&mut sleep_frame, badge);
+            *frame = sleep_frame;
+            panel.show_base(frame.as_bytes())?;
+            panel_refresh.reset_after_external_global(PanelGlobalReason::SleepImage);
+            sync_panel_refresh_diagnostics(state, &*panel_refresh);
+            info!(
+                "rustmix-wave=panel-refresh plan=global-base reason=sleep-image transport=global-base"
+            );
+            sleep_label
+        };
         sleep_mode.enter(restore_route, sleep_label.clone());
         // Real deep sleep is a full reboot, so nothing in RAM survives a
         // SELECT-key wake. Record whether the device was actively reading a
@@ -4814,7 +4839,7 @@ mod firmware {
             info!("rustmix-wave=light-sleep status=entering wake=pmic-irq-gpio{PMIC_IRQ_GPIO}");
             return Ok(Some(LightStandby::new(standby, badge)));
         }
-        power_down(misc_power, standby);
+        power_down(misc_power, standby, frame);
         Ok(None)
     }
 

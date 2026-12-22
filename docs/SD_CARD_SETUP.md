@@ -23,7 +23,7 @@ Use a FAT-formatted microSD (FAT32 for cards up to 32 GB; exFAT is not supported
   VOLUME.TXT      audio volume (volume=0-100)
   UPDATE.TXT      update channel (channel=stable or beta)
   UPDFOUND.TXT    update found and not installed yet
-  SLEEPIDX.TXT  SLEEPAT.TXT
+  SLEEPIDX.TXT  SLEEPAT.TXT  SLEEPSCR.BIN (the sleep screen left on the glass)
   SETUP.TXT       first-start pages: page=N while under way, done=1 after
   BOOTTIME.LOG  RESETS.LOG   diagnostics, moved to .OLD at 64 KB
 /LEGGIMI.TXT  /README.TXT   what the folders are for, written on a new card
