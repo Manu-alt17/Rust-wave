@@ -11,6 +11,9 @@ use crate::{buttons::ButtonEvent, first_run::SetupProgress, regional::Locale};
 /// Numbered pages, the language page not counted.
 pub const SETUP_NUMBERED_PAGES: usize = 5;
 
+/// Row of the Wi-Fi page that moves on.
+const WIFI_NEXT_ROW: usize = 2;
+
 /// One page of the first-run setup.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SetupPage {
@@ -70,8 +73,8 @@ impl SetupPage {
     #[must_use]
     pub const fn row_count(self) -> usize {
         match self {
-            Self::Language | Self::Keys | Self::Wifi | Self::Clock => 2,
-            Self::Book => 3,
+            Self::Language | Self::Keys | Self::Clock => 2,
+            Self::Wifi | Self::Book => 3,
             Self::Done => 1,
         }
     }
@@ -97,6 +100,8 @@ pub enum SetupOutcome {
     LanguageChosen(Locale),
     /// Open the phone portal; closing it comes back here.
     OpenWifiPortal,
+    /// Wait for the router's WPS button, or stop waiting; stays here.
+    RouterButton,
     /// Open the date and time editor; leaving it comes back here.
     OpenClockEditor,
     /// Open "Connect to PC"; it ends in a restart.
@@ -155,7 +160,11 @@ impl SetupUiState {
     /// of a device that already has a network.
     fn go(&mut self, page: SetupPage, wifi_ready: bool) {
         self.page = page;
-        self.selected = usize::from(page == SetupPage::Wifi && wifi_ready);
+        self.selected = if page == SetupPage::Wifi && wifi_ready {
+            WIFI_NEXT_ROW
+        } else {
+            0
+        };
         if !self.from_settings {
             self.progress_request = Some(SetupProgress::Page(page.index()));
         }
@@ -213,9 +222,11 @@ impl SetupUiState {
                 if last {
                     self.go(SetupPage::Clock, wifi_ready);
                     SetupOutcome::None
+                } else if self.selected == 1 {
+                    SetupOutcome::RouterButton
                 } else {
                     // Back from the portal, the cursor is on "next".
-                    self.selected = 1;
+                    self.selected = WIFI_NEXT_ROW;
                     SetupOutcome::OpenWifiPortal
                 }
             }
@@ -275,6 +286,13 @@ impl SetupUiState {
                 SetupOutcome::LeftToSettings
             }
             None => SetupOutcome::None,
+        }
+    }
+
+    /// The router's button brought a network: the cursor goes to "next".
+    pub fn network_joined(&mut self) {
+        if self.active && self.page == SetupPage::Wifi {
+            self.selected = WIFI_NEXT_ROW;
         }
     }
 
@@ -345,7 +363,7 @@ mod tests {
             setup.apply(ButtonEvent::Select, false),
             SetupOutcome::OpenWifiPortal
         );
-        assert_eq!((setup.page, setup.selected), (SetupPage::Wifi, 1));
+        assert_eq!((setup.page, setup.selected), (SetupPage::Wifi, 2));
         assert_eq!(setup.apply(ButtonEvent::Select, true), SetupOutcome::None);
         assert_eq!(setup.page, SetupPage::Clock);
         assert_eq!(setup.apply(ButtonEvent::Select, true), SetupOutcome::None);
@@ -394,7 +412,7 @@ mod tests {
         let mut setup = first_run();
         setup.apply(ButtonEvent::Select, true);
         setup.apply(ButtonEvent::Select, true);
-        assert_eq!((setup.page, setup.selected), (SetupPage::Wifi, 1));
+        assert_eq!((setup.page, setup.selected), (SetupPage::Wifi, 2));
     }
 
     #[test]

@@ -278,6 +278,11 @@ fn validate_ssid(ssid: &str) -> Result<()> {
 }
 
 fn validate_password(password: &str) -> Result<()> {
+    // 64 hexadecimal digits are the key itself rather than a password: some
+    // routers send that when their WPS button is used.
+    if password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
     if password.len() > 63 {
         bail!("password must contain at most 63 UTF-8 bytes");
     }

@@ -213,6 +213,34 @@ impl NetworkSnapshot {
     }
 }
 
+/// Joining a network with the router's WPS button: no password to type, the
+/// router hands it over. Shown on the Network screen and on the first-run
+/// Wi-Fi page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RouterButtonState {
+    #[default]
+    Idle,
+    /// Waiting for the button to be pressed on the router.
+    Waiting,
+    /// The router sent its network; joining it as any other.
+    Joining,
+    Failed(RouterButtonFailure),
+}
+
+/// Why the router's button led nowhere.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouterButtonFailure {
+    /// No router with WPS switched on answered in two minutes.
+    NobodyAnswered,
+    /// More than one router had its button pressed: joining either could be
+    /// the neighbour's.
+    TwoRouters,
+    /// The router answered and then gave no network (WPS off, WPA3 only).
+    Refused,
+    /// The network came but could not be joined or saved.
+    JoinFailed,
+}
+
 /// The hotspot's own address: gateway, DNS server and portal in one.
 ///
 /// Deliberately outside the private ranges. The hotspot answers every DNS
@@ -241,7 +269,13 @@ pub struct ProvisioningApInfo {
 
 #[cfg(target_os = "espidf")]
 pub mod espidf {
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::{
+        sync::{
+            atomic::{AtomicI32, Ordering},
+            Mutex,
+        },
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
 
     use anyhow::{anyhow, Context, Result};
     use embedded_svc::wifi::{
@@ -256,10 +290,13 @@ pub mod espidf {
         sys,
         wifi::{BlockingWifi, EspWifi},
     };
-    use log::warn;
+    use log::{info, warn};
 
     use crate::{
-        network::{NetworkSnapshot, NtpSyncState, ProvisioningApInfo, WifiConnectionState},
+        network::{
+            NetworkSnapshot, NtpSyncState, ProvisioningApInfo, RouterButtonFailure,
+            WifiConnectionState,
+        },
         network_config::{NetworkConfig, SavedNetwork},
         network_scan::WifiScanEntry,
         ntp::{utc_from_unix_seconds, MIN_VALID_SNTP_UNIX_SECONDS},
@@ -338,8 +375,67 @@ pub mod espidf {
         CandidateCooldown,
     }
 
+    /// A wait for the router's WPS button.
+    struct RouterButtonWait {
+        since: Instant,
+        /// The driver session is on; off until the radio is up, and between
+        /// one attempt and the next.
+        running: bool,
+        retry_at: Instant,
+        refusals: u8,
+    }
+
+    /// What the driver reported, set from its event task.
+    static WPS_EVENT: AtomicI32 = AtomicI32::new(-1);
+    /// Networks received, name and password. Never logged.
+    static WPS_NETWORKS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+    /// The press counts for two minutes on the router; a little more here
+    /// lets the driver report its own timeout first.
+    const WPS_WINDOW: Duration = Duration::from_secs(125);
+    const WPS_RETRY_PAUSE: Duration = Duration::from_secs(2);
+    const WPS_MAX_REFUSALS: u8 = 3;
+
+    fn text_field(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
+    unsafe extern "C" fn on_wps_event(
+        _arg: *mut core::ffi::c_void,
+        _base: sys::esp_event_base_t,
+        id: i32,
+        data: *mut core::ffi::c_void,
+    ) {
+        let event = id as sys::wifi_event_t;
+        if !matches!(
+            event,
+            sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_SUCCESS
+                | sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_FAILED
+                | sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_TIMEOUT
+                | sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_PBC_OVERLAP
+        ) {
+            return;
+        }
+        // Several networks come with the event; a single one comes without
+        // data, already set as the station's configuration.
+        if event == sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_SUCCESS && !data.is_null() {
+            let success = unsafe { &*data.cast::<sys::wifi_event_sta_wps_er_success_t>() };
+            if let Ok(mut networks) = WPS_NETWORKS.lock() {
+                *networks = success
+                    .ap_cred
+                    .iter()
+                    .take(usize::from(success.ap_cred_cnt))
+                    .map(|cred| (text_field(&cred.ssid), text_field(&cred.passphrase)))
+                    .collect();
+            }
+        }
+        WPS_EVENT.store(id, Ordering::Release);
+    }
+
     /// Own Wi-Fi and SNTP services for as long as the firmware is running.
     pub struct NetworkRuntime {
+        router_button: Option<RouterButtonWait>,
         wifi: Option<BlockingWifi<EspWifi<'static>>>,
         sntp: Option<EspSntp<'static>>,
         snapshot: NetworkSnapshot,
@@ -395,6 +491,7 @@ pub mod espidf {
                 boot_phase: None,
                 boot_started_at: None,
                 candidate_cooldown_started_at: None,
+                router_button: None,
                 driver_started: false,
                 scan_started_at: None,
                 candidates: Vec::new(),
@@ -427,6 +524,7 @@ pub mod espidf {
                 boot_phase: None,
                 boot_started_at: None,
                 candidate_cooldown_started_at: None,
+                router_button: None,
                 driver_started: false,
                 scan_started_at: None,
                 candidates: Vec::new(),
@@ -457,6 +555,7 @@ pub mod espidf {
                 boot_phase: None,
                 boot_started_at: None,
                 candidate_cooldown_started_at: None,
+                router_button: None,
                 driver_started: false,
                 scan_started_at: None,
                 candidates: Vec::new(),
@@ -537,6 +636,7 @@ pub mod espidf {
                 }),
                 boot_started_at: Some(Instant::now()),
                 candidate_cooldown_started_at: None,
+                router_button: None,
                 driver_started: true,
                 scan_started_at: scan_started.then(Instant::now),
                 candidates: config.networks.clone(),
@@ -558,6 +658,157 @@ pub mod espidf {
         }
 
         #[must_use]
+        pub const fn is_waiting_for_router_button(&self) -> bool {
+            self.router_button.is_some()
+        }
+
+        /// Start waiting for the router's WPS button. Leaves the current
+        /// network; [`Self::poll_router_button`] carries it on.
+        pub fn start_router_button(&mut self) -> Result<()> {
+            self.stop_router_button();
+            self.sntp = None;
+            self.boot_phase = None;
+            self.boot_started_at = None;
+            self.candidate_cooldown_started_at = None;
+            self.scan_started_at = None;
+            self.candidates.clear();
+            self.candidate_index = 0;
+            let wifi = self.wifi.as_mut().context("Wi-Fi driver is unavailable")?;
+            let _ = unsafe { sys::esp_wifi_scan_stop() };
+            let _ = wifi.wifi_mut().disconnect();
+            wifi.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+            if !wifi.is_started().unwrap_or(false) {
+                wifi.wifi_mut().start()?;
+            }
+            self.driver_started = true;
+            let status = unsafe {
+                sys::esp_event_handler_register(
+                    sys::WIFI_EVENT,
+                    sys::ESP_EVENT_ANY_ID,
+                    Some(on_wps_event),
+                    core::ptr::null_mut(),
+                )
+            };
+            anyhow::ensure!(status == sys::ESP_OK, "WPS event handler: {status}");
+            WPS_EVENT.store(-1, Ordering::Release);
+            if let Ok(mut networks) = WPS_NETWORKS.lock() {
+                networks.clear();
+            }
+            let now = Instant::now();
+            self.router_button = Some(RouterButtonWait {
+                since: now,
+                running: false,
+                retry_at: now,
+                refusals: 0,
+            });
+            self.snapshot.wifi_state = WifiConnectionState::Connecting;
+            self.snapshot.ntp_state = NtpSyncState::WaitingForWifi;
+            self.snapshot.ssid = None;
+            self.snapshot.ipv4_address = None;
+            self.snapshot.rssi_dbm = None;
+            self.snapshot.error = None;
+            self.ntp_reported = false;
+            Ok(())
+        }
+
+        /// End the wait, whatever its state. Does not reconnect.
+        pub fn stop_router_button(&mut self) {
+            let Some(wait) = self.router_button.take() else {
+                return;
+            };
+            unsafe {
+                if wait.running {
+                    sys::esp_wifi_wps_disable();
+                }
+                sys::esp_event_handler_unregister(
+                    sys::WIFI_EVENT,
+                    sys::ESP_EVENT_ANY_ID,
+                    Some(on_wps_event),
+                );
+            }
+        }
+
+        /// Advance the wait: `None` while it goes on, then the network the
+        /// router sent (name and password) or why there is none. The wait is
+        /// over once this returns `Some`.
+        pub fn poll_router_button(
+            &mut self,
+        ) -> Option<std::result::Result<(String, String), RouterButtonFailure>> {
+            let wait = self.router_button.as_mut()?;
+            let event = WPS_EVENT.swap(-1, Ordering::AcqRel);
+            let outcome = if event == sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_SUCCESS as i32 {
+                let received = WPS_NETWORKS
+                    .lock()
+                    .ok()
+                    .and_then(|mut networks| core::mem::take(&mut *networks).into_iter().next());
+                let network = received.or_else(|| {
+                    let mut config = unsafe { core::mem::zeroed::<sys::wifi_config_t>() };
+                    let status = unsafe {
+                        sys::esp_wifi_get_config(sys::wifi_interface_t_WIFI_IF_STA, &mut config)
+                    };
+                    (status == sys::ESP_OK).then(|| {
+                        let sta = unsafe { &config.sta };
+                        (text_field(&sta.ssid), text_field(&sta.password))
+                    })
+                });
+                match network {
+                    Some(network) if !network.0.is_empty() => Some(Ok(network)),
+                    _ => Some(Err(RouterButtonFailure::Refused)),
+                }
+            } else if event == sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_TIMEOUT as i32 {
+                Some(Err(RouterButtonFailure::NobodyAnswered))
+            } else if event == sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_PBC_OVERLAP as i32 {
+                Some(Err(RouterButtonFailure::TwoRouters))
+            } else if event == sys::wifi_event_t_WIFI_EVENT_STA_WPS_ER_FAILED as i32 {
+                // Routers do drop a first exchange: try again while the
+                // press still counts.
+                wait.refusals += 1;
+                if wait.running {
+                    unsafe { sys::esp_wifi_wps_disable() };
+                    wait.running = false;
+                }
+                wait.retry_at = Instant::now() + WPS_RETRY_PAUSE;
+                (wait.refusals >= WPS_MAX_REFUSALS).then_some(Err(RouterButtonFailure::Refused))
+            } else if wait.since.elapsed() >= WPS_WINDOW {
+                Some(Err(if wait.refusals > 0 {
+                    RouterButtonFailure::Refused
+                } else {
+                    RouterButtonFailure::NobodyAnswered
+                }))
+            } else {
+                None
+            };
+            if outcome.is_none() && !wait.running && Instant::now() >= wait.retry_at {
+                let started = self
+                    .wifi
+                    .as_ref()
+                    .is_some_and(|wifi| wifi.is_started().unwrap_or(false));
+                if started {
+                    let mut config = unsafe { core::mem::zeroed::<sys::esp_wps_config_t>() };
+                    config.wps_type = sys::wps_type_WPS_TYPE_PBC;
+                    let status = unsafe {
+                        match sys::esp_wifi_wps_enable(&config) {
+                            sys::ESP_OK => {
+                                wait.running = true;
+                                sys::esp_wifi_wps_start(0)
+                            }
+                            error => error,
+                        }
+                    };
+                    info!("rustmix-wave=wifi-wps status=session-start code={status}");
+                    if status != sys::ESP_OK {
+                        self.stop_router_button();
+                        return Some(Err(RouterButtonFailure::Refused));
+                    }
+                }
+            }
+            if outcome.is_some() {
+                self.stop_router_button();
+            }
+            outcome
+        }
+
+        #[must_use]
         pub const fn is_provisioning(&self) -> bool {
             self.provisioning
         }
@@ -566,6 +817,7 @@ pub mod espidf {
         /// a later power-key wake can reconnect without rebuilding
         /// the complete application shell.
         pub fn suspend(&mut self) -> Result<()> {
+            self.stop_router_button();
             let _ = self.sntp.take();
             if let Some(wifi) = self.wifi.as_mut() {
                 let _ = wifi.disconnect();
@@ -721,6 +973,7 @@ pub mod espidf {
         /// gateway address is ESP-IDF's fixed SoftAP default, so it is
         /// reported immediately rather than polled for.
         pub fn start_provisioning(&mut self) -> Result<ProvisioningApInfo> {
+            self.stop_router_button();
             self.sntp = None;
             self.boot_phase = None;
             self.boot_started_at = None;
@@ -987,6 +1240,12 @@ pub mod espidf {
             });
             self.boot_started_at = Some(Instant::now());
             Ok(())
+        }
+
+        /// Keep the snapshot's count right after a network was saved outside
+        /// a reconnection.
+        pub fn set_saved_network_count(&mut self, count: usize) {
+            self.snapshot.saved_network_count = count;
         }
 
         pub fn record_resume_failure(&mut self, error: impl Into<String>) {

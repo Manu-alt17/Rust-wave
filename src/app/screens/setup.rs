@@ -375,7 +375,11 @@ fn draw_wifi(display: &mut OrientedFrameBuffer<'_>, state: &AppState) -> Result<
         t(locale, "saved, not connected", "salvata, non collegata")
     };
     let fields = [(t(locale, "Wi-Fi network", "Rete Wi-Fi"), network)];
-    let text = if ready {
+    let text = if let Some(notice) =
+        super::network::router_button_notice(state.router_button, locale)
+    {
+        notice
+    } else if ready {
         t(
             locale,
             "A network is already set up. Wi-Fi is for uploading books from a phone, keeping the clock right and getting updates.",
@@ -384,8 +388,8 @@ fn draw_wifi(display: &mut OrientedFrameBuffer<'_>, state: &AppState) -> Result<
     } else {
         t(
             locale,
-            "Wi-Fi is for uploading books from a phone, keeping the clock right and getting updates. Reading does not need it. You set it up from a phone, with a QR code.",
-            "Il Wi-Fi serve per caricare libri dal telefono, tenere giusto l'orologio e ricevere gli aggiornamenti. Per leggere non serve. Si configura dal telefono, con un codice QR.",
+            "Wi-Fi is for uploading books from a phone, keeping the clock right and getting updates. Reading does not need it. You set it up from a phone, with a QR code, or with the WPS button of the router.",
+            "Il Wi-Fi serve per caricare libri dal telefono, tenere giusto l'orologio e ricevere gli aggiornamenti. Per leggere non serve. Si configura dal telefono, con un codice QR, o con il tasto WPS del router.",
         )
     };
     draw_text_page(
@@ -397,6 +401,7 @@ fn draw_wifi(display: &mut OrientedFrameBuffer<'_>, state: &AppState) -> Result<
         if ready { &fields[..] } else { &[] },
         &[
             t(locale, "Set up from a phone", "Configura dal telefono"),
+            super::network::router_button_row(state.router_button, locale),
             if ready {
                 t(locale, "Next", "Avanti")
             } else {

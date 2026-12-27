@@ -33,10 +33,63 @@ use crate::{
         },
     },
     network::NetworkSnapshot,
+    network::{RouterButtonFailure, RouterButtonState},
     orientation::OrientedFrameBuffer,
     regional::Locale,
     wifi_transfer::{JoinAttemptState, WifiTransferSnapshot, WifiTransferState},
 };
+
+/// What to say about the router's WPS button, `None` when it is not in use.
+#[must_use]
+pub fn router_button_notice(button: RouterButtonState, locale: Locale) -> Option<&'static str> {
+    Some(match button {
+        RouterButtonState::Idle => return None,
+        RouterButtonState::Waiting => t(
+            locale,
+            "Press the WPS button on the router within two minutes.",
+            "Premi il tasto WPS sul router entro due minuti.",
+        ),
+        RouterButtonState::Joining => t(
+            locale,
+            "The router sent its network. Connecting...",
+            "Il router ha passato la rete. Mi collego...",
+        ),
+        RouterButtonState::Failed(RouterButtonFailure::NobodyAnswered) => t(
+            locale,
+            "No router answered. Move closer, press its WPS button and try again.",
+            "Nessun router ha risposto. Avvicinati, premi il suo tasto WPS e riprova.",
+        ),
+        RouterButtonState::Failed(RouterButtonFailure::TwoRouters) => t(
+            locale,
+            "Two routers have WPS on. Wait two minutes and try again.",
+            "Due router hanno il WPS attivo. Aspetta due minuti e riprova.",
+        ),
+        RouterButtonState::Failed(RouterButtonFailure::Refused) => t(
+            locale,
+            "The router gave no network: WPS may be off, or it uses WPA3 only.",
+            "Il router non ha passato la rete: forse ha il WPS spento o usa solo WPA3.",
+        ),
+        RouterButtonState::Failed(RouterButtonFailure::JoinFailed) => t(
+            locale,
+            "The router sent its network, but connecting to it failed.",
+            "Il router ha passato la rete, ma il collegamento non \u{00E8} riuscito.",
+        ),
+    })
+}
+
+/// The row that starts the wait, or stops it.
+#[must_use]
+pub fn router_button_row(button: RouterButtonState, locale: Locale) -> &'static str {
+    if button == RouterButtonState::Waiting {
+        t(
+            locale,
+            "Stop waiting for the router",
+            "Annulla l'attesa del router",
+        )
+    } else {
+        t(locale, "Router's WPS button", "Tasto WPS del router")
+    }
+}
 
 pub fn render_network(
     display: &mut OrientedFrameBuffer<'_>,
@@ -81,7 +134,19 @@ pub fn render_network(
 
     let body_line = i32::from(preferences.body_style().line_height());
     let mut rows_top = baseline - body_line + 10;
-    if let Some(ssid) = state.network_join_failed.as_deref() {
+    if let Some(notice) = router_button_notice(state.router_button, locale) {
+        let next = draw_paragraph(
+            display,
+            notice,
+            CONTENT_LEFT,
+            baseline,
+            preferences.body_style(),
+            CONTENT_WIDTH,
+            2,
+            2,
+        )?;
+        rows_top = next - i32::from(preferences.body_style().line_height()) + 8;
+    } else if let Some(ssid) = state.network_join_failed.as_deref() {
         // A "Connect" that did not work: say which network, and that the
         // device went back to the saved ones.
         let notice = match locale {
@@ -105,11 +170,12 @@ pub fn render_network(
         rows_top = next - i32::from(preferences.body_style().line_height()) + 8;
     }
     let saved = network.saved_network_count.to_string();
-    let rows: [(&str, &str); 4] = [
+    let rows: [(&str, &str); 5] = [
         (
             t(locale, "Configure via phone", "Configura da telefono"),
             "",
         ),
+        (router_button_row(state.router_button, locale), ""),
         (t(locale, "Saved networks", "Reti salvate"), &saved),
         (t(locale, "Retry connection", "Riprova connessione"), ""),
         (t(locale, "Details", "Dettagli"), ""),

@@ -64,7 +64,8 @@ mod firmware {
         input_timing::{self, Phase},
         mcu_deep_sleep,
         network::{
-            espidf::NetworkRuntime, NetworkLogFingerprint, NetworkSnapshot, WifiConnectionState,
+            espidf::NetworkRuntime, NetworkLogFingerprint, NetworkSnapshot, RouterButtonFailure,
+            RouterButtonState, WifiConnectionState,
         },
         network_config::{
             NetworkConfig, SavedNetwork, DEFAULT_NTP_SERVER, DEFAULT_TIMEZONE, WIFI_CONFIG_PATH,
@@ -1552,6 +1553,7 @@ mod firmware {
         // `NetworkRuntime::try_join_candidate`'s LAN fallback), so the
         // portal is not torn down mid-recovery.
         let mut portal_lan_recovering = false;
+        let mut router_button_joining: Option<(String, String)> = None;
         state.update_wifi_transfer_snapshot(WifiTransferSnapshot::default());
         let mut network_provision_join_pending: Option<(String, String)> = None;
         let mut network_provision_last_rescan = Instant::now();
@@ -2053,6 +2055,13 @@ mod firmware {
                     &network_config,
                     &mut state,
                     &wifi_transfer_server,
+                );
+                apply_router_button(
+                    &mut network_runtime,
+                    &mut network_config,
+                    &mut state,
+                    &wifi_transfer_server,
+                    &mut router_button_joining,
                 );
                 if let Some(scan_result) = network_runtime.poll_scan() {
                     if let Some(server) = wifi_transfer_server.as_ref() {
@@ -4366,6 +4375,148 @@ mod firmware {
         };
         if let Err(error) = result {
             warn!("rustmix-wave=network-connect-request status=failed error={error:#}");
+            runtime.record_resume_failure(format!("{error:#}"));
+        }
+        state.update_network_snapshot(runtime.snapshot());
+    }
+
+    /// The router's WPS button: start or stop the wait, join the network the
+    /// router sends and save it. Every step returns at once; called on each
+    /// turn of the main loop. When it ends without a network, the device goes
+    /// back to the saved ones.
+    fn apply_router_button(
+        runtime: &mut NetworkRuntime,
+        network_config: &mut Option<NetworkConfig>,
+        state: &mut AppState,
+        server: &Option<WifiTransferServer>,
+        joining: &mut Option<(String, String)>,
+    ) {
+        let request = state.take_router_button_request();
+        if request == Some(true) {
+            if server.is_some() || runtime.is_provisioning() || runtime.is_suspended() {
+                warn!("rustmix-wave=wifi-wps status=ignored reason=radio-busy");
+                return;
+            }
+            *joining = None;
+            state.router_button = match runtime.start_router_button() {
+                Ok(()) => {
+                    info!("rustmix-wave=wifi-wps status=waiting");
+                    RouterButtonState::Waiting
+                }
+                Err(error) => {
+                    warn!("rustmix-wave=wifi-wps status=start-failed error={error:#}");
+                    runtime.stop_router_button();
+                    RouterButtonState::Failed(RouterButtonFailure::Refused)
+                }
+            };
+            state.update_network_snapshot(runtime.snapshot());
+            return;
+        }
+
+        let mut failure = None;
+        match state.router_button {
+            RouterButtonState::Waiting => {
+                if !runtime.is_waiting_for_router_button() {
+                    // Standby or the portal took the radio, and reconnects
+                    // by itself when it is done.
+                    state.router_button = RouterButtonState::Idle;
+                    return;
+                }
+                if request == Some(false) || !state.router_button_on_screen() {
+                    info!("rustmix-wave=wifi-wps status=cancelled");
+                    runtime.stop_router_button();
+                    state.router_button = RouterButtonState::Idle;
+                    reconnect_saved_networks(runtime, network_config, state);
+                    return;
+                }
+                match runtime.poll_router_button() {
+                    None => {}
+                    Some(Ok((ssid, password))) => {
+                        info!("rustmix-wave=wifi-wps status=received ssid={ssid}");
+                        match runtime.try_join_candidate(ssid.clone(), password.clone()) {
+                            Ok(()) => {
+                                *joining = Some((ssid, password));
+                                state.router_button = RouterButtonState::Joining;
+                                state.update_network_snapshot(runtime.snapshot());
+                            }
+                            Err(error) => {
+                                warn!("rustmix-wave=wifi-wps status=join-failed error={error:#}");
+                                failure = Some(RouterButtonFailure::JoinFailed);
+                            }
+                        }
+                    }
+                    Some(Err(reason)) => failure = Some(reason),
+                }
+            }
+            RouterButtonState::Joining => match runtime.snapshot().wifi_state {
+                WifiConnectionState::Connected => {
+                    let Some((ssid, password)) = joining.take() else {
+                        state.router_button = RouterButtonState::Idle;
+                        return;
+                    };
+                    let saved = match network_config.clone() {
+                        Some(mut config) => config.upsert(ssid.clone(), password).map(|()| config),
+                        None => NetworkConfig::validated(
+                            vec![SavedNetwork {
+                                ssid: ssid.clone(),
+                                password,
+                            }],
+                            DEFAULT_TIMEZONE.into(),
+                            DEFAULT_NTP_SERVER.into(),
+                        ),
+                    }
+                    .and_then(|config| {
+                        config.save_to_path(WIFI_CONFIG_PATH)?;
+                        Ok(config)
+                    });
+                    match saved {
+                        Ok(config) => {
+                            state.network.saved_network_count = config.networks.len();
+                            *network_config = Some(config);
+                            runtime.set_saved_network_count(state.network.saved_network_count);
+                            state.set_saved_networks(saved_network_entries(
+                                network_config,
+                                Some(&ssid),
+                            ));
+                            state.router_button_joined();
+                            info!("rustmix-wave=wifi-wps status=saved ssid={ssid}");
+                        }
+                        Err(error) => {
+                            warn!("rustmix-wave=wifi-wps status=save-failed error={error:#}");
+                            state.router_button =
+                                RouterButtonState::Failed(RouterButtonFailure::JoinFailed);
+                        }
+                    }
+                }
+                WifiConnectionState::Connecting => {}
+                WifiConnectionState::Failed => failure = Some(RouterButtonFailure::JoinFailed),
+                _ => {
+                    // The portal or standby took the radio meanwhile.
+                    *joining = None;
+                    state.router_button = RouterButtonState::Idle;
+                }
+            },
+            // Said once: not again the next time the screen opens.
+            RouterButtonState::Failed(_) if !state.router_button_on_screen() => {
+                state.router_button = RouterButtonState::Idle;
+            }
+            _ => {}
+        }
+        if let Some(reason) = failure {
+            warn!("rustmix-wave=wifi-wps status=failed reason={reason:?}");
+            *joining = None;
+            state.router_button = RouterButtonState::Failed(reason);
+            reconnect_saved_networks(runtime, network_config, state);
+        }
+    }
+
+    fn reconnect_saved_networks(
+        runtime: &mut NetworkRuntime,
+        network_config: &Option<NetworkConfig>,
+        state: &mut AppState,
+    ) {
+        if let Err(error) = runtime.stop_provisioning(network_config.as_ref()) {
+            warn!("rustmix-wave=wifi-wps status=reconnect-failed error={error:#}");
             runtime.record_resume_failure(format!("{error:#}"));
         }
         state.update_network_snapshot(runtime.snapshot());

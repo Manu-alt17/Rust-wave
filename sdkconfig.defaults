@@ -160,3 +160,8 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # watchdogs before that call, the bootloader automatically reboots into the
 # previous, already-valid slot instead of retrying the new one.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# The router's WPS button (Settings, Network): ask for the network's password
+# rather than the key derived from it, which works on WPA2 only and is longer
+# than what WIFI.TXT used to accept.
+CONFIG_ESP_WIFI_WPS_PASSPHRASE=y

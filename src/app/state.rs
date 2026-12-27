@@ -6,7 +6,7 @@ use crate::{
     build_info::FIRMWARE_VERSION,
     buttons::ButtonEvent,
     clock_time_editor::{self, ClockEditField, ClockTimeEditor},
-    network::NetworkSnapshot,
+    network::{NetworkSnapshot, RouterButtonState},
     network_saved::NetworkSavedUiState,
     orientation::DisplayOrientation,
     ota::{InstallProgress, OtaCheckState, OtaUiRequest, UpdateChannel},
@@ -42,7 +42,7 @@ pub const DISPLAY_FIXED_WALLPAPER_ROW: usize = 2;
 pub const CLOCK_ACTION_COUNT: usize = 2;
 /// Configure via phone, saved networks, retry connection and details rows
 /// on the Network screen.
-pub const NETWORK_ACTION_COUNT: usize = 4;
+pub const NETWORK_ACTION_COUNT: usize = 5;
 /// Rows of the Software Update screen: the action the current state offers
 /// (check, install, retry...) and the release channel.
 pub const OTA_ACTION_COUNT: usize = 2;
@@ -128,6 +128,10 @@ pub struct AppState {
     /// SSID of a saved network the user asked to connect to, awaiting the
     /// runtime owner in main.rs.
     network_join_request: Option<String>,
+    /// The router's WPS button, as main.rs last reported it.
+    pub router_button: RouterButtonState,
+    /// Start waiting for it (`true`) or stop, for main.rs.
+    router_button_request: Option<bool>,
     /// "Retry connection" on the Network screen, awaiting the runtime owner
     /// in main.rs: reconnect with the whole saved list.
     network_retry_request: bool,
@@ -251,6 +255,8 @@ impl Default for AppState {
             network_saved: NetworkSavedUiState::default(),
             network_saved_forget_request: None,
             network_join_request: None,
+            router_button: RouterButtonState::Idle,
+            router_button_request: None,
             network_retry_request: false,
             network_join_target: None,
             network_join_failed: None,
@@ -447,14 +453,16 @@ impl AppState {
                             self.wifi_transfer_return_route = ScreenRoute::Network;
                             self.router.navigate_to(ScreenRoute::WifiTransfer);
                         }
-                        1 => {
+                        1 => self.toggle_router_button(),
+                        2 => {
                             self.network_saved.close_menu();
                             self.router.navigate_to(ScreenRoute::NetworkSaved);
                         }
-                        2 => {
+                        3 => {
                             // Nothing to retry without a saved network.
                             if self.network.saved_network_count > 0 {
                                 self.network_retry_request = true;
+                                self.router_button = RouterButtonState::Idle;
                                 self.network_join_target = None;
                                 self.network_join_failed = None;
                             }
@@ -807,6 +815,7 @@ impl AppState {
                 self.wifi_transfer_return_route = ScreenRoute::Setup;
                 self.router.navigate_to(ScreenRoute::WifiTransfer);
             }
+            SetupOutcome::RouterButton => self.toggle_router_button(),
             SetupOutcome::OpenClockEditor => {
                 self.open_clock_time_editor();
                 self.router.navigate_to(ScreenRoute::ClockSetTime);
@@ -1015,6 +1024,7 @@ impl AppState {
             (SavedNetworkAction::Connect, Some(ssid)) => {
                 self.network_join_request = Some(ssid.clone());
                 self.network_join_target = Some(ssid);
+                self.router_button = RouterButtonState::Idle;
                 self.network_join_failed = None;
                 // The Network screen shows the attempt as it goes.
                 self.router.navigate_to(ScreenRoute::Network);
@@ -1031,6 +1041,42 @@ impl AppState {
     #[must_use]
     pub fn take_network_join_request(&mut self) -> Option<String> {
         self.network_join_request.take()
+    }
+
+    /// SELECT on "router's WPS button": wait for it, or stop waiting.
+    fn toggle_router_button(&mut self) {
+        match self.router_button {
+            RouterButtonState::Waiting => self.router_button_request = Some(false),
+            RouterButtonState::Joining => {}
+            _ => {
+                self.router_button_request = Some(true);
+                self.network_join_target = None;
+                self.network_join_failed = None;
+            }
+        }
+    }
+
+    /// Start (`true`) or stop waiting for the router's button.
+    #[must_use]
+    pub fn take_router_button_request(&mut self) -> Option<bool> {
+        self.router_button_request.take()
+    }
+
+    /// Whether the screen that shows the wait is still open: leaving it
+    /// ends the wait.
+    #[must_use]
+    pub fn router_button_on_screen(&self) -> bool {
+        match self.router.current() {
+            ScreenRoute::Network => true,
+            ScreenRoute::Setup => self.setup.page == crate::app::setup::SetupPage::Wifi,
+            _ => false,
+        }
+    }
+
+    /// The router's network was joined and saved.
+    pub fn router_button_joined(&mut self) {
+        self.router_button = RouterButtonState::Idle;
+        self.setup.network_joined();
     }
 
     /// "Retry connection" was chosen: the runtime owner in main.rs should
@@ -2434,7 +2480,7 @@ mod tests {
     fn network_saved_action_opens_the_saved_network_list() {
         let mut state = AppState::default();
         state.router.navigate_to(ScreenRoute::Network);
-        state.network_action_selected = 1;
+        state.network_action_selected = 2;
         state.apply(ButtonEvent::Select);
         assert_eq!(state.active_route(), ScreenRoute::NetworkSaved);
     }
@@ -2620,7 +2666,7 @@ mod tests {
         state.update_network_snapshot(network_snapshot(WifiConnectionState::Connected, "Home"));
         assert_eq!(state.network_join_failed.as_deref(), Some("Office"));
         state.router.navigate_to(ScreenRoute::Network);
-        state.network_action_selected = 2;
+        state.network_action_selected = 3;
         state.apply(ButtonEvent::Select);
         assert_eq!(state.network_join_failed, None);
     }
@@ -2669,7 +2715,7 @@ mod tests {
     fn network_retry_is_requested_only_with_a_saved_network() {
         let mut state = AppState::default();
         state.router.navigate_to(ScreenRoute::Network);
-        state.network_action_selected = 2;
+        state.network_action_selected = 3;
         state.apply(ButtonEvent::Select);
         assert!(!state.take_network_retry_request());
         state.network.saved_network_count = 2;
@@ -2677,9 +2723,39 @@ mod tests {
         assert!(state.take_network_retry_request());
         assert!(!state.take_network_retry_request());
         assert_eq!(state.active_route(), ScreenRoute::Network);
-        state.network_action_selected = 3;
+        state.network_action_selected = 4;
         state.apply(ButtonEvent::Select);
         assert_eq!(state.active_route(), ScreenRoute::NetworkDetails);
+    }
+
+    #[test]
+    fn the_router_button_starts_and_stops_from_network_and_first_run() {
+        use crate::network::RouterButtonState;
+
+        let mut state = AppState::default();
+        state.router.navigate_to(ScreenRoute::Network);
+        state.network_action_selected = 1;
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.take_router_button_request(), Some(true));
+        state.router_button = RouterButtonState::Waiting;
+        assert!(state.router_button_on_screen());
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.take_router_button_request(), Some(false));
+        state.back();
+        assert!(!state.router_button_on_screen());
+
+        let mut state = first_run_at(crate::app::setup::SetupPage::Wifi);
+        state.apply(ButtonEvent::Down);
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.take_router_button_request(), Some(true));
+        assert!(state.router_button_on_screen());
+        state.router_button = RouterButtonState::Joining;
+        state.router_button_joined();
+        assert_eq!(state.router_button, RouterButtonState::Idle);
+        // The cursor is on "next".
+        state.apply(ButtonEvent::Select);
+        assert_eq!(state.setup.page, crate::app::setup::SetupPage::Clock);
+        assert!(!state.router_button_on_screen());
     }
 
     #[test]
@@ -3131,7 +3207,7 @@ mod tests {
             assert_eq!(state.active_route(), ScreenRoute::Setup);
             assert_eq!(
                 (state.setup.page, state.setup.selected),
-                (SetupPage::Wifi, 1)
+                (SetupPage::Wifi, 2)
             );
         }
 

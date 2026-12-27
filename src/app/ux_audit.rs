@@ -28,7 +28,7 @@ use super::{
 use crate::{
     audiobook::{Audiobook, AudiobookTrack, ListeningPosition, NowPlaying, PlayerState},
     framebuffer::FrameBuffer,
-    network::WifiConnectionState,
+    network::{RouterButtonFailure, RouterButtonState, WifiConnectionState},
     network_saved::SavedNetworkEntry,
     orientation::DisplayOrientation,
     ota::{InstallProgress, OtaCheckState},
@@ -935,10 +935,49 @@ fn scenarios() -> Vec<(String, Arrange)> {
         Box::new(|state| {
             state.network.wifi_state = WifiConnectionState::Failed;
             state.network.error = Some(LONG_ERROR.into());
-            state.network_action_selected = 2;
+            state.network_action_selected = 3;
             state.router.navigate_to(ScreenRoute::Network);
         }),
     );
+    for (name, button) in [
+        ("waiting", RouterButtonState::Waiting),
+        ("joining", RouterButtonState::Joining),
+        (
+            "nobody",
+            RouterButtonState::Failed(RouterButtonFailure::NobodyAnswered),
+        ),
+        (
+            "two",
+            RouterButtonState::Failed(RouterButtonFailure::TwoRouters),
+        ),
+        (
+            "refused",
+            RouterButtonState::Failed(RouterButtonFailure::Refused),
+        ),
+        (
+            "join-failed",
+            RouterButtonState::Failed(RouterButtonFailure::JoinFailed),
+        ),
+    ] {
+        add(
+            &format!("network-wps-{name}"),
+            Box::new(move |state| {
+                state.network.wifi_state = WifiConnectionState::Connecting;
+                state.network_action_selected = 1;
+                state.router_button = button;
+                state.router.navigate_to(ScreenRoute::Network);
+            }),
+        );
+        add(
+            &format!("setup-wifi-wps-{name}"),
+            Box::new(move |state| {
+                state.network.wifi_state = WifiConnectionState::Connecting;
+                state.begin_first_run_setup(SetupPage::Wifi.index());
+                state.setup.selected = 1;
+                state.router_button = button;
+            }),
+        );
+    }
     add(
         "network-details",
         Box::new(|state| {
