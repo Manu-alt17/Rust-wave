@@ -9,6 +9,9 @@
 - **Updates are looked for only while charging, once an hour**, awake or in standby, over a saved Wi-Fi network. Nothing is installed by itself: a **NUOVO** label marks Opzioni in Home and Aggiorna in there, and stays across restarts until the update is installed. Home no longer jumps to the Update screen.
 - **One SELECT installs a firmware update**; the previous firmware comes back by itself if the new one does not start. A bootloader still takes two.
 - The small black square on the selected tile is gone: the thick border says it already.
+- **Wi-Fi page, uploads hold on.** A pause of 5 seconds used to end an upload with "The device does not answer"; now the device waits about 25 seconds and the page tries up to three times. An upload cut halfway is refused instead of being saved as a whole book, and a file the phone cannot read (still in a cloud) says so. Failed uploads are noted in `System/UPLOAD.LOG`, without the file's name.
+- **Choosing files from the phone's sign-in window goes on in the browser**: Android's window cannot choose files. On an iPhone the page says how to open Safari.
+- The upload boxes no longer list formats: a book or audiobook of another format is refused with the reason, before it is sent.
 - Fixed: after a light sleep, audio used before the standby stayed without its codec, whose power standby cuts, and the header kept the time and battery of the standby entry until something else redrew them.
 
 ## v1.6.0-beta.6 — Standby modes on trial

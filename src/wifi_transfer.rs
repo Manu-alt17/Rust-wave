@@ -527,6 +527,13 @@ pub mod espidf {
         WIFI_TRANSFER_SERVER_STACK_BYTES, WIFI_TRANSFER_STREAM_CHUNK_BYTES,
     };
 
+    /// Reads in a row that may time out (5 s each) before an upload counts
+    /// as dropped. Below the 45 s the page waits before giving up, since the
+    /// server answers nobody else meanwhile.
+    const UPLOAD_SILENT_READS: u32 = 5;
+    /// Why uploads failed, on the card.
+    const UPLOAD_LOG_PATH: &str = "/sdcard/System/UPLOAD.LOG";
+
     const PORTAL_HTML: &str = r##"<!doctype html>
 <html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Rustmix Wave</title><style>
@@ -549,7 +556,8 @@ a{color:var(--accent)}
 .pill.on b{color:var(--ok)}
 .pill.off{border-color:var(--danger);color:var(--danger)}
 .banner{background:var(--card);border-bottom:2px solid var(--danger);padding:.7rem 1rem;display:flex;gap:.8rem;align-items:center;font-size:.9rem}
-.banner span{flex:1}
+.banner span,.banner div{flex:1}
+.banner[hidden]{display:none}
 .tabs{display:flex;background:var(--card);border-bottom:1px solid var(--border);overflow-x:auto}
 .tab{flex:1;min-width:max-content;border:0;background:none;padding:.8rem .55rem;min-height:48px;color:var(--muted);border-bottom:3px solid transparent;cursor:pointer}
 .tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
@@ -744,8 +752,8 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 
 <section id="tab-books" class="tabpanel" hidden>
 <div class="card">
-<div class="drop" id="dropBooks" onclick="document.getElementById('fileBooks').click()" data-en="Tap to choose your books (EPUB or TXT), or drag them here">Tocca per scegliere i tuoi libri (EPUB o TXT), oppure trascinali qui</div>
-<input id="fileBooks" type="file" multiple accept=".epub,.txt" hidden>
+<div class="drop" id="dropBooks" onclick="chooseFiles('fileBooks')" data-en="Tap to choose your books, or drag them here">Tocca per scegliere i tuoi libri, oppure trascinali qui</div>
+<input id="fileBooks" type="file" multiple hidden>
 <div class="queue" id="queueBooks"></div>
 </div>
 <div class="card">
@@ -756,8 +764,8 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 
 <section id="tab-audio" class="tabpanel" hidden>
 <div class="card">
-<div class="drop" id="dropAudio" onclick="document.getElementById('fileAudio').click()" data-en="Tap to choose the MP3 files of an audiobook, or drag them here">Tocca per scegliere i file MP3 di un audiolibro, oppure trascinali qui</div>
-<input id="fileAudio" type="file" multiple accept=".mp3,audio/mpeg" hidden>
+<div class="drop" id="dropAudio" onclick="chooseFiles('fileAudio')" data-en="Tap to choose the files of an audiobook, or drag them here">Tocca per scegliere i file di un audiolibro, oppure trascinali qui</div>
+<input id="fileAudio" type="file" multiple hidden>
 <p class="hint" data-en="One file is one audiobook. Several files together become one title, and its tracks play in name order. Files over 64 MB go by USB cable.">Un file solo &egrave; un audiolibro. Pi&ugrave; file insieme diventano un solo titolo, con le tracce in ordine di nome. I file oltre 64 MB si copiano con il cavo USB.</p>
 <div class="queue" id="queueAudio"></div>
 </div>
@@ -773,7 +781,7 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 <div id="bgPick">
 <p class="hint" data-en="The picture that stays on the screen while the device is in standby. It is saved in black and white.">&Egrave; l&apos;immagine che resta sullo schermo quando il dispositivo &egrave; in standby. Viene salvata in bianco e nero.</p>
 <div class="row-flex" style="margin-top:.6rem">
-<button class="btn grow" id="bgChoose" onclick="document.getElementById('fileBg').click()"></button>
+<button class="btn grow" id="bgChoose" onclick="chooseFiles('fileBg')"></button>
 <button class="btn grow only-desktop" onclick="toast(L('Copia un\'immagine in un altro sito, poi premi Ctrl+V su questa pagina.','Copy a picture on another site, then press Ctrl+V on this page.'))" id="bgPaste"></button>
 </div>
 <input id="fileBg" type="file" accept="image/*" hidden>
@@ -806,12 +814,12 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 <div class="path" id="fxPath"></div>
 <input class="only-desktop" id="fxSearch" type="search" style="width:240px" oninput="fxRender()">
 <button class="btn icon only-phone" id="fxSearchBtn" onclick="fxToggleSearch()" aria-label="Cerca" data-en-label="Search"></button>
-<button class="btn primary only-desktop" id="fxUploadD" onclick="document.getElementById('fileFx').click()"></button>
+<button class="btn primary only-desktop" id="fxUploadD" onclick="chooseFiles('fileFx')"></button>
 <button class="btn only-desktop" id="fxNewD" onclick="fxNewFolder()"></button>
 </div>
 <div class="bar only-phone" id="fxSearchBar" hidden><input class="grow" id="fxSearchP" type="search" oninput="fxRender()"></div>
 <div class="bar only-phone">
-<button class="btn primary" id="fxUploadP" onclick="document.getElementById('fileFx').click()"></button>
+<button class="btn primary" id="fxUploadP" onclick="chooseFiles('fileFx')"></button>
 <button class="btn" id="fxNewP" onclick="fxNewFolder()"></button>
 <span class="grow"></span>
 <button class="btn icon" id="fxMoreBtn" onclick="fxToolbarMenu(this)" aria-label="Altro" data-en-label="More"></button>
@@ -932,6 +940,8 @@ function explainError(e){
   const known=[
     [/failed to fetch|networkerror|load failed|network error/i,L('Il dispositivo non risponde: di solito è perché la schermata Carica, Wi-Fi è stata chiusa. Riaprila sul dispositivo.','The device does not answer: usually because its Upload, Wi-Fi screen was closed. Open it again on the device.')],
     [/upload exceeds/i,tooBigText()],
+    [/upload keeps dropping/i,L('Il collegamento cade durante il caricamento. Tieni il telefono vicino al dispositivo e, se chiede se restare su questa rete senza internet, accetta. Poi riprova.','The connection drops during the upload. Keep the phone near the device and, if it asks whether to stay on this network without internet, accept. Then try again.')],
+    [/unreadable source file/i,L('Il telefono non riesce a leggere questo file. Se è in un cloud (Drive, OneDrive), scaricalo prima sul telefono, poi riprova.','The phone cannot read this file. If it is in a cloud (Drive, OneDrive), download it to the phone first, then try again.')],
     [/protected configuration file/i,L('È un file di impostazioni del dispositivo: da qui non si può toccare.','This is one of the device\'s settings files: it cannot be changed from here.')],
     [/name not allowed/i,L('Questo nome non si può usare sulla scheda: niente / : * ? " < > | né barre rovesciate, e niente punti o spazi alla fine.','This name cannot be used on the card: no / : * ? " < > | or backslashes, and no dots or spaces at the end.')],
     [/path exceeds/i,L('Il percorso è troppo lungo: accorcia il nome del file o della cartella.','The path is too long: shorten the name of the file or folder.')],
@@ -994,6 +1004,34 @@ async function pollLink(){
 }
 function fetchSpace(){readStatus(false).catch(()=>{})}
 async function retryLink(){try{await readStatus(true);refreshActiveTab()}catch(e){showLink(false)}}
+
+// --- finestra "Accedi alla rete": the window a phone opens by itself on
+// joining the hotspot is not a browser. Android's never shows the file
+// chooser, so nothing can be uploaded from it. A link of a kind it does not
+// know makes Android offer to go on in the real browser, and keep this
+// network for it: choosing files there follows such a link.
+function signInWindow(){
+  let ua=navigator.userAgent;
+  if(/Android/.test(ua))return /; wv\)/.test(ua)?'android':'';
+  if(/iPhone|iPad|iPod/.test(ua))return /Safari\//.test(ua)?'':'apple';
+  return '';
+}
+// Every "choose files" button of the page goes through here.
+function chooseFiles(inputId){
+  let kind=portalHotspot?signInWindow():'';
+  if(!kind){$(inputId).click();return}
+  if(kind==='apple'){signInHelp(kind);return}
+  location.href='rustmix-browser:open';
+  // Still here: this phone ignored the link, so say how to do it by hand.
+  setTimeout(()=>{if(document.visibilityState==='visible')signInHelp(kind)},2500);
+}
+function signInHelp(kind){
+  let address=location.host;
+  let sheet=openSheet('<h2>'+L('Continua nel browser','Go on in the browser')+'</h2><p class="hint">'+escapeHtml(kind==='android'
+    ?L('Questa finestra non può scegliere i file. Dal menu con i tre puntini scegli "Usa questa rete così com\'è", poi apri il browser e scrivi '+address,'This window cannot choose files. From the three-dot menu pick "Use this network as is", then open the browser and type '+address)
+    :L('Questa finestra non può scegliere i file. Chiudila scegliendo di usare la rete senza internet, poi apri Safari e scrivi '+address,'This window cannot choose files. Close it choosing to use the network without internet, then open Safari and type '+address))+'</p><div class="actions"><button class="btn primary" id="signOk">OK</button></div>');
+  sheet.querySelector('#signOk').onclick=closeSheet;
+}
 
 // --- finestre: testo da chiedere, cartella da scegliere, anteprima ---
 let sheetClose=null;
@@ -1101,7 +1139,46 @@ window.addEventListener('pagehide',()=>{for(const item of pendingDeletes.values(
 // Long file names are kept: only the characters FAT cannot store are
 // replaced, and the trailing dots and spaces it would silently drop.
 function safeName(name){let s=String(name).replace(/[\\\/:*?"<>|\u0000-\u001f]/g,'_').replace(/[. ]+$/,'').trim();return s.slice(0,200)||'file'}
-function queueStateText(state){return {queued:L('in coda','queued'),uploading:L('caricamento','uploading'),done:L('caricato','uploaded')}[state]}
+function queueStateText(state){return {queued:L('in coda','queued'),uploading:L('caricamento','uploading'),retrying:L('collegamento interrotto, riprovo...','connection dropped, trying again...'),done:L('caricato','uploaded')}[state]}
+// Send `file` to `path` on the card. Read whole first: Android may hand over
+// a file of a cloud app that breaks off, or changes, while it is being sent,
+// and the browser then reports it as a network failure. A connection that
+// drops is tried again once the device answers, up to three times.
+const UPLOAD_TRIES=3,UPLOAD_WAIT_MS=45000;
+async function sendFile(path,file,onProgress,onRetry){
+  let body;
+  try{body=new Blob([await file.arrayBuffer()],{type:'application/octet-stream'})}
+  catch(e){throw new Error('unreadable source file')}
+  for(let attempt=1;;attempt++){
+    try{return await sendOnce(path,body,onProgress)}
+    catch(e){
+      if(!e.dropped)throw e;
+      if(attempt>=UPLOAD_TRIES)throw new Error('upload keeps dropping');
+      if(onRetry)onRetry();
+      if(!await waitForDevice())throw new Error('Failed to fetch');
+    }
+  }
+}
+function sendOnce(path,body,onProgress){
+  return new Promise((resolve,reject)=>{
+    let xhr=new XMLHttpRequest();
+    xhr.open('POST','/api/upload?path='+enc(path));
+    xhr.upload.onprogress=function(e){if(e.lengthComputable){lastTouch=Date.now();onProgress(Math.round(e.loaded/e.total*100))}};
+    xhr.onload=function(){if(xhr.status>=200&&xhr.status<300)resolve();else reject(new Error(xhr.responseText||('HTTP '+xhr.status)))};
+    xhr.onerror=function(){let e=new Error('upload dropped');e.dropped=true;reject(e)};
+    xhr.send(body);
+  });
+}
+async function waitForDevice(){
+  let until=Date.now()+UPLOAD_WAIT_MS;
+  while(Date.now()<until){
+    await new Promise(r=>setTimeout(r,1500));
+    let stop=new AbortController(),timer=setTimeout(()=>stop.abort(),8000);
+    try{let r=await fetch('/api/status?alive=1',{signal:stop.signal,cache:'no-store'});if(r.ok)return true}catch(e){}
+    finally{clearTimeout(timer)}
+  }
+  return false;
+}
 function createUploader(opts){
   let queue=[],busy=false;
   function render(){
@@ -1116,28 +1193,23 @@ function createUploader(opts){
   function handleFiles(fileList,dir,existing){
     let target=dir||opts.getDir();
     let used=existing||opts.getExisting(target);
-    queue=queue.filter(q=>q.status==='queued'||q.status==='uploading');
+    queue=queue.filter(q=>q.status==='queued'||q.status==='uploading'||q.status==='retrying');
     for(const file of Array.from(fileList)){
       let name=safeName(file.name),base=name,i=1;
       while(used.has(name.toLowerCase())){let dot=base.lastIndexOf('.');let stem=dot<=0?base:base.slice(0,dot);let ext=dot<=0?'':base.slice(dot);name=stem+' ('+i+')'+ext;i++}
       used.add(name.toLowerCase());
       // Refused here rather than by the device after 64 MB went through.
       // So is a path longer than the device accepts (128 bytes).
-      let refused=file.size>MAX_UPLOAD_BYTES?tooBigText():(new TextEncoder().encode(joinPath(target,name)).length>128?explainError('path exceeds'):'');
+      let refused=opts.accepts&&!opts.accepts.test(file.name)?opts.refusal():file.size>MAX_UPLOAD_BYTES?tooBigText():(new TextEncoder().encode(joinPath(target,name)).length>128?explainError('path exceeds'):'');
       queue.push({file:file,name:name,dir:target,status:refused?'error':'queued',progress:0,error:refused});
     }
     render();
     process();
   }
   function uploadOne(item){
-    return new Promise((resolve,reject)=>{
-      let xhr=new XMLHttpRequest();
-      xhr.open('POST','/api/upload?path='+enc(joinPath(item.dir,item.name)));
-      xhr.upload.onprogress=function(e){if(e.lengthComputable){item.progress=Math.round(e.loaded/e.total*100);render()}};
-      xhr.onload=function(){if(xhr.status>=200&&xhr.status<300)resolve();else reject(new Error(xhr.responseText||('HTTP '+xhr.status)))};
-      xhr.onerror=function(){reject(new Error('Failed to fetch'))};
-      xhr.send(item.file);
-    });
+    return sendFile(joinPath(item.dir,item.name),item.file,
+      percent=>{item.status='uploading';item.progress=percent;render()},
+      ()=>{item.status='retrying';item.progress=0;render()});
   }
   async function process(){
     if(busy)return;busy=true;let any=false;
@@ -1330,7 +1402,7 @@ async function pregenerateBookCoverClientSide(item){
 // pregenerateBookCoverClientSide sopra), quindi sia questa pagina che la
 // schermata Libreria del dispositivo le trovano gia in cache.
 let books=[];
-const booksUploader=createUploader({containerId:'queueBooks',getDir:()=>'/Books',getExisting:()=>new Set(books.map(b=>baseName(b.path).toLowerCase())),onItemDone:pregenerateBookCoverClientSide,onDone:()=>{status(L('Libri caricati','Books uploaded'));refreshBooks();fetchSpace()}});
+const booksUploader=createUploader({containerId:'queueBooks',accepts:/\.(epub|epu|txt)$/i,refusal:()=>L('Formato non compatibile: il dispositivo legge libri EPUB e TXT.','Format not supported: the device reads EPUB and TXT books.'),getDir:()=>'/Books',getExisting:()=>new Set(books.map(b=>baseName(b.path).toLowerCase())),onItemDone:pregenerateBookCoverClientSide,onDone:()=>{status(L('Libri caricati','Books uploaded'));refreshBooks();fetchSpace()}});
 wireDropZone('dropBooks','fileBooks',booksUploader);
 async function refreshBooks(){
   try{
@@ -1348,7 +1420,7 @@ function renderBooks(){
     let p=escapeHtml(b.path);
     html+='<div class="book-card"><div class="book-cover" data-empty="'+L('Nessuna copertina','No cover')+'"><img src="/api/cover?path='+enc(b.path)+'" alt="" loading="lazy" onerror="this.parentElement.classList.add(\'empty\')"></div><div class="book-title">'+escapeHtml(b.title)+'</div><div class="hint" style="margin:0">'+escapeHtml(b.format)+' &middot; '+formatBytes(b.size)+'</div><div class="card-actions"><button class="btn" data-p="'+p+'" onclick="downloadPaths([this.dataset.p])">'+L('Scarica','Download')+'</button><button class="btn danger" data-p="'+p+'" onclick="deleteBook(this.dataset.p)">'+L('Elimina','Delete')+'</button></div></div>';
   }
-  $('bookGrid').innerHTML=html||'<p class="hint">'+(present.length?L('Nessun libro con questo titolo.','No book with this title.'):L('Nessun libro. Tocca il riquadro qui sopra per caricare i tuoi EPUB o TXT.','No books yet. Tap the box above to upload your EPUB or TXT files.'))+'</p>';
+  $('bookGrid').innerHTML=html||'<p class="hint">'+(present.length?L('Nessun libro con questo titolo.','No book with this title.'):L('Nessun libro. Tocca il riquadro qui sopra per caricare i tuoi libri.','No books yet. Tap the box above to upload your books.'))+'</p>';
   $('bookCount').textContent=present.length+' '+(present.length===1?L('libro','book'):L('libri','books'));
 }
 function deleteBook(path){deleteWithUndo([{path:path,folder:false}],done=>{if(done)refreshBooks();else renderBooks()})}
@@ -1365,8 +1437,9 @@ function commonTitle(files){
   return prefix.length>=3?prefix:L('Audiolibro','Audiobook');
 }
 async function audioFilesChosen(list){
-  let files=Array.from(list).filter(f=>/\.mp3$/i.test(f.name));
-  if(!files.length){toast(L('Servono file MP3.','MP3 files are needed.'),{error:true});return}
+  let all=Array.from(list),files=all.filter(f=>/\.mp3$/i.test(f.name)),left=all.length-files.length;
+  if(left)toast(L('Formato non compatibile: il dispositivo riproduce audiolibri MP3.','Format not supported: the device plays MP3 audiobooks.')+(files.length?L(' File saltati: ',' Files skipped: ')+left+'.':''),{error:true});
+  if(!files.length)return;
   if(files.length===1){
     audioUploader.handleFiles(files,'/Audiobooks',new Set(audioEntries.map(e=>e.name.toLowerCase())));
     return;
@@ -1414,7 +1487,7 @@ function renderAudio(){
     let meta=folder?(info?info.count+' '+(info.count===1?L('traccia','track'):L('tracce','tracks'))+' · '+formatBytes(info.size):'...'):'1 file · '+formatBytes(e.size);
     html+='<div class="row" tabindex="0" data-p="'+escapeHtml(path)+'" data-f="'+(folder?1:0)+'" onclick="audioMenu(this,this.querySelector(\'.more\'))"><span class="ic">'+ICON.music+'</span><div class="nm"><div>'+escapeHtml(folder?e.name:e.name.replace(/\.mp3$/i,''))+'</div><div class="meta" style="display:block">'+escapeHtml(meta)+'</div></div><button class="more" aria-label="'+L('Azioni','Actions')+'">'+ICON.more+'</button></div>';
   }
-  $('audioRows').innerHTML=html||'<div class="empty-note">'+L('Nessun audiolibro. Tocca il riquadro qui sopra per caricare i file MP3.','No audiobooks yet. Tap the box above to upload MP3 files.')+'</div>';
+  $('audioRows').innerHTML=html||'<div class="empty-note">'+L('Nessun audiolibro. Tocca il riquadro qui sopra per caricarne uno.','No audiobooks yet. Tap the box above to upload one.')+'</div>';
 }
 function audioMenu(row,anchor){
   let path=row.dataset.p,folder=row.dataset.f==='1';
@@ -1659,14 +1732,9 @@ async function uploadBackground(){
     let bytes=buildSleepBmp(portraitToNative(renderPortraitDither()));
     let name=await nextSleepName();
     let blob=new Blob([bytes],{type:'application/octet-stream'});
-    await new Promise((resolve,reject)=>{
-      let xhr=new XMLHttpRequest();
-      xhr.open('POST','/api/upload?path='+enc('/Wallpapers/'+name));
-      xhr.upload.onprogress=function(e){if(e.lengthComputable)bgStatus(L('Salvataggio ','Saving ')+Math.round(e.loaded/e.total*100)+'%')};
-      xhr.onload=function(){if(xhr.status>=200&&xhr.status<300)resolve();else reject(new Error(xhr.responseText||('HTTP '+xhr.status)))};
-      xhr.onerror=function(){reject(new Error('Failed to fetch'))};
-      xhr.send(blob);
-    });
+    await sendFile('/Wallpapers/'+name,blob,
+      percent=>bgStatus(L('Salvataggio ','Saving ')+percent+'%'),
+      ()=>bgStatus(L('Collegamento interrotto, riprovo...','Connection dropped, trying again...')));
     hideStages();
     bgStatus(L('Sfondo salvato. Lo trovi qui sotto.','Wallpaper saved. You find it below.'));
     refreshSleepGallery();
@@ -2783,6 +2851,9 @@ initApp();
                 ensure_same_origin(request.header("Origin"), request.header("Host"))?;
                 let relative = required_query(request.uri(), "path")?;
                 let path = resolve_portal_path(&relative).map_err(|error| anyhow!(error))?;
+                let expected = request
+                    .header("Content-Length")
+                    .and_then(|length| length.trim().parse::<usize>().ok());
                 let temporary = temporary_path(&path)?;
                 if temporary.exists() {
                     fs::remove_file(&temporary)?;
@@ -2792,14 +2863,43 @@ initApp();
                         .with_context(|| format!("create {}", temporary.display()))?;
                     let mut buffer = [0_u8; WIFI_TRANSFER_STREAM_CHUNK_BYTES];
                     let mut total = 0;
+                    let mut silent_reads = 0;
+                    let mut touched_at = Instant::now();
                     loop {
-                        let read = request.read(&mut buffer)?;
+                        let read = match request.connection().read(&mut buffer) {
+                            Ok(read) => read,
+                            // Nothing came for `recv_wait_timeout` (5 s): a
+                            // phone that scans for networks or saves power
+                            // pauses that long and then goes on.
+                            Err(error)
+                                if error.code() == sys::HTTPD_SOCK_ERR_TIMEOUT
+                                    && silent_reads + 1 < UPLOAD_SILENT_READS =>
+                            {
+                                silent_reads += 1;
+                                continue;
+                            }
+                            Err(error) => {
+                                bail!("upload interrupted after {total} bytes: {error}");
+                            }
+                        };
                         if read == 0 { break; }
+                        silent_reads = 0;
                         total += read;
+                        // A long upload is activity: without this the portal
+                        // closed itself under one longer than its idle limit.
+                        if touched_at.elapsed() >= Duration::from_secs(10) {
+                            touched_at = Instant::now();
+                            lock(&upload_shared).touch_activity();
+                        }
                         if total > WIFI_TRANSFER_MAX_UPLOAD_BYTES {
                             bail!("upload exceeds 64 MiB limit");
                         }
                         StdWrite::write_all(&mut file, &buffer[..read])?;
+                    }
+                    // A connection closed half way also reads as "no more
+                    // bytes": without this a cut book was kept as whole.
+                    if let Some(expected) = expected.filter(|expected| total < *expected) {
+                        bail!("upload interrupted after {total} of {expected} bytes");
                     }
                     StdWrite::flush(&mut file)?;
                     Ok(total)
@@ -2808,6 +2908,11 @@ initApp();
                     Ok(total) => total,
                     Err(error) => {
                         let _ = fs::remove_file(&temporary);
+                        // Kept on the card: a failed upload is noticed away
+                        // from any serial port. The name of the file is not.
+                        let line = format!("rustmix-wave=wifi-upload status=failed error={error:#}");
+                        warn!("{line}");
+                        let _ = crate::sd_log::append(UPLOAD_LOG_PATH, &format!("{line}\n"));
                         return Err(error);
                     }
                 };
@@ -4039,6 +4144,21 @@ mod tests {
         assert!(!is_portal_system_folder(
             &resolve_portal_path("/Books/System").unwrap()
         ));
+    }
+
+    #[test]
+    fn a_dropped_upload_is_tried_again_and_a_sign_in_window_points_to_the_browser() {
+        let page = portal_page();
+        // One sender for books, audiobooks, files and wallpapers.
+        assert_eq!(page.matches("new XMLHttpRequest()").count(), 1);
+        assert!(page.contains("if(attempt>=UPLOAD_TRIES)"));
+        assert!(page.contains("await file.arrayBuffer()"));
+        // Android offers its browser only for a link it cannot open itself.
+        assert!(page.contains("location.href='rustmix-browser:open'"));
+        // So every picker has to go through the function that knows.
+        assert!(!page.contains("onclick=\"document.getElementById('file"));
+        assert_eq!(page.matches("onclick=\"chooseFiles('file").count(), 5);
+        assert!(page.contains("; wv\\)"));
     }
 
     #[test]
