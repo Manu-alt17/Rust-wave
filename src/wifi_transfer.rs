@@ -843,10 +843,7 @@ input[type=text],input[type=search],input[type=password]{background:transparent;
 <div class="card">
 <h2 data-en="Saved networks">Reti salvate</h2>
 <div id="wifiSaved"></div>
-<div class="row-flex" style="margin-top:.6rem"><button class="btn primary" onclick="chooseFiles('fileQr')" data-en="Use the network's QR code">Usa il codice QR della rete</button>
-<button class="btn" onclick="wifiOpenJoin('',false)" data-en="Add a network by name">Aggiungi una rete scrivendo il nome</button></div>
-<p class="hint" data-en="With the QR code there is no password to type: choose a screenshot of the code your phone shows for a network it knows (on Samsung: Settings, Connections, Wi-Fi, the gear next to the network, QR code), or a photo of the one on the router's label.">Con il codice QR non serve scrivere la password: scegli uno screenshot del codice che il telefono mostra per una rete che conosce (su Samsung: Impostazioni, Connessioni, Wi-Fi, ingranaggio accanto alla rete, Codice QR), oppure una foto di quello sull&apos;etichetta del router.</p>
-<input id="fileQr" type="file" accept="image/*" hidden>
+<button class="btn" style="margin-top:.6rem" onclick="wifiOpenJoin('',false)" data-en="Add a network by name">Aggiungi una rete scrivendo il nome</button>
 </div>
 <div class="card">
 <h2 data-en="Networks nearby">Reti vicine</h2>
@@ -2260,14 +2257,12 @@ function wifiOpenJoin(ssid,locked){
     +'<input type="text" id="wifiSsid" autocomplete="off" autocapitalize="none" placeholder="'+L('Nome della rete','Network name')+'"'+(locked?' hidden':'')+'>'
     +'<div class="pw"><input type="password" id="wifiPw" autocomplete="off" autocapitalize="none" placeholder="'+L('Password (vuota se la rete è aperta)','Password (empty for an open network)')+'"><button class="btn" id="wifiPwShow">'+L('Mostra','Show')+'</button></div>'
     +(portalHotspot?'':'<p class="hint">'+L('Il dispositivo lascia la rete su cui è adesso per provare questa. Se riesce, lo ritrovi al nuovo indirizzo mostrato sul suo schermo; se non riesce, torna qui da solo.','The device leaves the network it is on to try this one. If it works, you find it at the new address shown on its screen; if it fails, it comes back here by itself.')+'</p>')
-    +'<button class="btn small" id="wifiQr">'+L('Usa un codice QR al posto della password','Use a QR code instead of the password')+'</button>'
     +'<p class="hint" id="wifiJoinStatus" role="status"></p>'
     +'<div class="actions"><button class="btn" id="wifiNo">'+L('Annulla','Cancel')+'</button><button class="btn primary" id="wifiOk">'+L('Collega e salva','Connect and save')+'</button></div>');
   let ssidInput=sheet.querySelector('#wifiSsid'),pw=sheet.querySelector('#wifiPw');
   ssidInput.value=ssid||'';
   sheet.querySelector('#wifiPwShow').onclick=function(){let hide=pw.type==='text';pw.type=hide?'password':'text';this.textContent=hide?L('Mostra','Show'):L('Nascondi','Hide')};
   sheet.querySelector('#wifiNo').onclick=closeSheet;
-  sheet.querySelector('#wifiQr').onclick=()=>chooseFiles('fileQr');
   sheet.querySelector('#wifiOk').onclick=()=>wifiSubmitJoin(ssidInput.value.trim(),pw.value);
   (locked?pw:ssidInput).focus();
 }
@@ -2292,263 +2287,6 @@ async function wifiPollJoin(misses){
     setTimeout(()=>wifiPollJoin(misses+1),1500);
   }
 }
-// --- codice QR di una rete Wi-Fi: phones show one for a network they know,
-// and routers often have it on the label. The browser's own reader works
-// only on https pages, so this page brings its own: up to version 15, far
-// more than a network's name and password take.
-const QR_ECC=['7,10,15,20,26,18,20,24,30,18,20,24,26,30,22','10,16,26,18,24,16,18,22,22,26,30,22,22,24,24','13,22,18,26,18,24,18,22,20,24,28,26,24,20,30','17,28,22,16,22,28,26,26,24,28,24,28,22,24,24'].map(r=>r.split(',').map(Number));
-const QR_BLOCKS=['1,1,1,1,1,2,2,2,2,4,4,4,4,4,6','1,1,1,2,2,4,4,4,5,5,5,8,9,9,10','1,1,2,2,4,4,6,6,8,8,8,10,12,16,12','1,1,2,4,4,4,5,6,8,8,11,11,16,16,18'].map(r=>r.split(',').map(Number));
-const QR_EXP=[],QR_LOG=[];
-for(let i=0,x=1;i<255;i++){QR_EXP[i]=x;QR_LOG[x]=i;x<<=1;if(x&256)x^=285}
-function qrMul(a,b){return a&&b?QR_EXP[(QR_LOG[a]+QR_LOG[b])%255]:0}
-function qrInv(a){return QR_EXP[(255-QR_LOG[a])%255]}
-// Reed-Solomon: repairs `code` in place, false when it is beyond repair.
-function qrRepair(code,ecc){
-  let n=code.length;
-  const syndromes=()=>{let s=[];for(let i=0;i<ecc;i++){let v=0;for(const c of code)v=qrMul(v,QR_EXP[i])^c;s.push(v)}return s};
-  let syn=syndromes();
-  if(syn.every(v=>!v))return true;
-  let sigma=[1],prev=[1],len=0,gap=1,last=1;
-  for(let i=0;i<ecc;i++){
-    let d=syn[i];
-    for(let j=1;j<=len;j++)d^=qrMul(sigma[j]||0,syn[i-j]);
-    if(!d){gap++;continue}
-    let old=sigma.slice(),k=qrMul(d,qrInv(last));
-    prev.forEach((v,j)=>{sigma[j+gap]=(sigma[j+gap]||0)^qrMul(k,v)});
-    for(let j=0;j<sigma.length;j++)sigma[j]=sigma[j]||0;
-    if(2*len<=i){len=i+1-len;prev=old;last=d;gap=1}else gap++;
-  }
-  if(len*2>ecc)return false;
-  let omega=[];
-  for(let i=0;i<ecc;i++){let v=0;for(let j=0;j<=Math.min(i,len);j++)v^=qrMul(sigma[j]||0,syn[i-j]);omega.push(v)}
-  let found=0;
-  for(let p=0;p<n;p++){
-    let xi=QR_EXP[(255-p%255)%255],value=0,slope=0,top=0,pow=1;
-    for(let j=0;j<=len;j++){let t=qrMul(sigma[j]||0,pow);value^=t;if(j&1)slope^=t;pow=qrMul(pow,xi)}
-    if(value)continue;
-    pow=1;for(const o of omega){top^=qrMul(o,pow);pow=qrMul(pow,xi)}
-    if(!slope)return false;
-    code[n-1-p]^=qrMul(top,qrInv(slope));found++;
-  }
-  return found===len&&syndromes().every(v=>!v);
-}
-// The text of a sampled square of modules, null when it is not a QR code.
-function qrReadModules(at,size){
-  let version=(size-17)/4,first=0,second=0;
-  for(let i=0;i<15;i++){
-    first|=(i<6?at(8,i):i<8?at(8,i+1):i===8?at(7,8):at(14-i,8))<<i;
-    second|=(i<8?at(size-1-i,8):at(8,size-15+i))<<i;
-  }
-  let format=-1,best=4;
-  for(let f=0;f<32;f++){
-    let rem=f;for(let i=0;i<10;i++)rem=(rem<<1)^((rem>>9)*0x537);
-    let word=(f<<10|rem)^0x5412;
-    for(const seen of [first,second]){let d=0;for(let x=seen^word;x;x&=x-1)d++;if(d<best){best=d;format=f}}
-  }
-  if(format<0)return null;
-  let level=[1,0,3,2][format>>3],mask=format&7;
-  let marks=[];
-  if(version>1){
-    let n=Math.floor(version/7)+2,step=Math.floor((version*8+n*3+5)/(n*4-4))*2;
-    marks=[6];for(let p=size-7,i=1;i<n;i++,p-=step)marks.splice(1,0,p);
-  }
-  const fixed=(x,y)=>{
-    if(x===6||y===6||(x<9&&y<9)||(x<9&&y>size-9)||(x>size-9&&y<9))return true;
-    if(version>6&&((x>size-12&&y<6)||(y>size-12&&x<6)))return true;
-    let l=marks.length-1;
-    return marks.some((a,i)=>marks.some((b,j)=>!((!i&&!j)||(!i&&j===l)||(i===l&&!j))&&Math.abs(x-a)<3&&Math.abs(y-b)<3));
-  };
-  const flip=(x,y)=>[(x+y)%2,y%2,x%3,(x+y)%3,(Math.floor(x/3)+Math.floor(y/2))%2,x*y%2+x*y%3,(x*y%2+x*y%3)%2,((x+y)%2+x*y%3)%2][mask]===0;
-  let raw=[],byte=0,count=0;
-  for(let right=size-1;right>=1;right-=2){
-    if(right===6)right=5;
-    for(let v=0;v<size;v++)for(let j=0;j<2;j++){
-      let x=right-j,y=(right+1)&2?v:size-1-v;
-      if(fixed(x,y))continue;
-      byte=byte<<1|(at(x,y)^(flip(x,y)?1:0));
-      if(++count===8){raw.push(byte);byte=0;count=0}
-    }
-  }
-  let blocks=QR_BLOCKS[level][version-1],ecc=QR_ECC[level][version-1];
-  let shortLen=Math.floor(raw.length/blocks),shorts=blocks-raw.length%blocks,parts=[],k=0;
-  for(let b=0;b<blocks;b++)parts.push([]);
-  for(let i=0;i<=shortLen-ecc;i++)for(let b=0;b<blocks;b++)if(i<shortLen-ecc||b>=shorts)parts[b].push(raw[k++]);
-  for(let i=0;i<ecc;i++)for(let b=0;b<blocks;b++)parts[b].push(raw[k++]);
-  let data=[];
-  for(const part of parts){if(!qrRepair(part,ecc))return null;data=data.concat(part.slice(0,part.length-ecc))}
-  let pos=0,out=[];
-  const take=n=>{let v=0;for(;n>0;n--,pos++)v=v<<1|(data[pos>>3]>>(7-(pos&7))&1);return v};
-  const put=text=>{for(const c of text)out.push(c.charCodeAt(0))};
-  const chars='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:',wide=version>9;
-  while(data.length*8-pos>=4){
-    let mode=take(4);
-    if(!mode)break;
-    if(mode===7){let b=take(8);if(b>=192)take(16);else if(b>=128)take(8);continue}
-    if(mode===4){for(let n=take(wide?16:8);n>0;n--)out.push(take(8))}
-    else if(mode===2){let n=take(wide?11:9);for(;n>1;n-=2){let v=take(11);put(chars.charAt(Math.floor(v/45))+chars.charAt(v%45))}if(n)put(chars.charAt(take(6)))}
-    else if(mode===1){let n=take(wide?12:10);for(;n>0;n-=3){let d=Math.min(n,3);put(String(take([0,4,7,10][d])).padStart(d,'0'))}}
-    else return null;
-    if(pos>data.length*8)return null;
-  }
-  return new TextDecoder().decode(new Uint8Array(out));
-}
-// Solves for the map from four module points to four image points.
-function qrMap(from,to){
-  let rows=[];
-  from.forEach(([x,y],i)=>{let [u,v]=to[i];rows.push([x,y,1,0,0,0,-u*x,-u*y,u],[0,0,0,x,y,1,-v*x,-v*y,v])});
-  for(let c=0;c<8;c++){
-    let p=c;for(let r=c+1;r<8;r++)if(Math.abs(rows[r][c])>Math.abs(rows[p][c]))p=r;
-    if(Math.abs(rows[p][c])<1e-9)return null;
-    [rows[c],rows[p]]=[rows[p],rows[c]];
-    for(let r=0;r<8;r++)if(r!==c){let k=rows[r][c]/rows[c][c];if(k)for(let j=c;j<9;j++)rows[r][j]-=k*rows[c][j]}
-  }
-  let m=rows.map((r,i)=>r[8]/r[i]);
-  return (x,y)=>{let w=m[6]*x+m[7]*y+1;return [(m[0]*x+m[1]*y+m[2])/w,(m[3]*x+m[4]*y+m[5])/w]};
-}
-// `dark` is one byte per pixel. Looks for the three corner squares, whose
-// dark and light runs go 1:1:3:1:1 in every direction.
-function qrFind(dark,w,h){
-  const px=(x,y)=>{x=Math.round(x);y=Math.round(y);return x>=0&&y>=0&&x<w&&y<h?dark[y*w+x]:0};
-  const ratio=r=>{let m=(r[0]+r[1]+r[2]+r[3]+r[4])/7;return m>=1&&Math.abs(r[2]-3*m)<1.5*m&&[0,1,3,4].every(i=>Math.abs(r[i]-m)<.7*m+.5)?m:0};
-  // The same check through a point, along one axis: its middle, or null.
-  const cross=(x,y,dx,dy)=>{
-    let runs=[0,0,0,0,0],limit=w+h;
-    if(!px(x,y))return null;
-    let a=0,b=0;
-    for(let side=-1;side<2;side+=2){
-      let i=side<0?0:1,want=1;
-      for(let ring=0;ring<3;ring++,want^=1){
-        let n=0;
-        while(n<limit&&x+dx*side*i>=0&&y+dy*side*i>=0&&x+dx*side*i<w&&y+dy*side*i<h&&px(x+dx*side*i,y+dy*side*i)===want){i++;n++}
-        runs[2+side*ring]+=n;
-        if(!ring){if(side<0)a=i;else b=i}
-      }
-    }
-    let m=ratio(runs);
-    return m?{shift:(b-a)/2,m:m}:null;
-  };
-  let marks=[];
-  for(let y=0;y<h;y++){
-    let runs=[],start=0;
-    for(let x=1;x<=w;x++){
-      if(x<w&&dark[y*w+x]===dark[y*w+x-1])continue;
-      runs.push(x-start);
-      if(dark[y*w+x-1]&&runs.length>4){
-        let last=runs.slice(-5);
-        if(ratio(last)){
-          let cx=x-1-last[4]-last[3]-(last[2]-1)/2,v=cross(cx,y,0,1);
-          let c=v&&cross(cx,y+v.shift,1,0);
-          if(c){
-            let mx=cx+c.shift,my=y+v.shift,m=(v.m+c.m)/2;
-            let near=marks.find(k=>Math.hypot(k.x-mx,k.y-my)<3*m);
-            if(near){near.x=(near.x*near.n+mx)/(near.n+1);near.y=(near.y*near.n+my)/(near.n+1);near.n++}
-            else marks.push({x:mx,y:my,m:m,n:1});
-          }
-        }
-      }
-      start=x;
-    }
-  }
-  marks.sort((a,b)=>b.n-a.n);marks=marks.slice(0,10);
-  for(let i=0;i<marks.length;i++)for(let j=i+1;j<marks.length;j++)for(let k=j+1;k<marks.length;k++){
-    let t=[marks[i],marks[j],marks[k]];
-    if(Math.max(...t.map(p=>p.m))>1.8*Math.min(...t.map(p=>p.m)))continue;
-    const far=(p,q)=>Math.hypot(p.x-q.x,p.y-q.y);
-    let turn=[[0,1,2],[1,0,2],[2,0,1]].sort((p,q)=>far(t[q[1]],t[q[2]])-far(t[p[1]],t[p[2]]))[0];
-    let a=t[turn[0]],b=t[turn[1]],c=t[turn[2]];
-    if((b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)<0)[b,c]=[c,b];
-    let ab=far(a,b),ac=far(a,c);
-    if(Math.max(ab,ac)>1.4*Math.min(ab,ac)||Math.abs(far(b,c)/Math.hypot(ab,ac)-1)>.2)continue;
-    // Runs across a tilted square come out longer than its modules.
-    let angle=Math.atan2(Math.abs(b.y-a.y),Math.abs(b.x-a.x)),m=(a.m+b.m+c.m)/3*Math.max(Math.cos(angle),Math.sin(angle));
-    let guess=((ab+ac)/2/m+7-17)/4;
-    let versions=[...Array(15).keys()].map(v=>v+1).filter(v=>Math.abs(v-guess)<2.6).sort((p,q)=>Math.abs(p-guess)-Math.abs(q-guess));
-    for(const version of versions){
-      let size=version*4+17,s=size-7;
-      let flat=[[a.x,a.y],[b.x,b.y],[c.x,c.y],[b.x+c.x-a.x,b.y+c.y-a.y]],corners=[[3.5,3.5],[size-3.5,3.5],[3.5,size-3.5]];
-      let maps=[qrMap(corners.concat([[size-3.5,size-3.5]]),flat)];
-      if(version>1){
-        // A photo taken at an angle: the small square near the fourth
-        // corner says by how much.
-        let ux=[(b.x-a.x)/s,(b.y-a.y)/s],uy=[(c.x-a.x)/s,(c.y-a.y)/s],base=[a.x+(s-3)*(ux[0]+uy[0]),a.y+(s-3)*(ux[1]+uy[1])],top=null;
-        for(let p=-5;p<=5;p+=.25)for(let q=-5;q<=5;q+=.25){
-          let ox=base[0]+p*ux[0]+q*uy[0],oy=base[1]+p*ux[1]+q*uy[1],score=0;
-          for(let r=-2;r<3;r++)for(let e=-2;e<3;e++)if(px(ox+e*ux[0]+r*uy[0],oy+e*ux[1]+r*uy[1])===(Math.max(Math.abs(r),Math.abs(e))===1?0:1))score++;
-          score-=Math.hypot(p,q)*.1;
-          if(!top||score>top.score+1e-9)top={score:score,sum:[ox,oy],n:1};
-          else if(Math.abs(score-top.score)<.06){top.sum[0]+=ox;top.sum[1]+=oy;top.n++}
-        }
-        if(top.score>20)maps.unshift(qrMap(corners.concat([[size-6.5,size-6.5]]),flat.slice(0,3).concat([[top.sum[0]/top.n,top.sum[1]/top.n]])));
-      }
-      for(const map of maps){
-        if(!map)continue;
-        let text=qrReadModules((x,y)=>{let p=map(x+.5,y+.5);return px(p[0]-.5,p[1]-.5)},size);
-        if(text!==null)return text;
-      }
-    }
-  }
-  return null;
-}
-// `light` is one brightness byte per pixel.
-function qrDecode(light,w,h){
-  let sums=new Float64Array((w+1)*(h+1));
-  for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){row+=light[y*w+x];sums[(y+1)*(w+1)+x+1]=sums[y*(w+1)+x+1]+row}}
-  let mean=sums[sums.length-1]/(w*h),dark=new Uint8Array(w*h);
-  // One threshold for a screenshot, then a local one for a photo in uneven
-  // light; and light on dark, as phones in dark mode may show it.
-  for(const reach of [0,Math.round(Math.min(w,h)/8),Math.round(Math.min(w,h)/20)])for(const inverted of [0,1]){
-    for(let y=0;y<h;y++)for(let x=0;x<w;x++){
-      let level=reach?0:Math.min(mean,128);
-      if(reach){
-        let x0=Math.max(0,x-reach),x1=Math.min(w,x+reach+1),y0=Math.max(0,y-reach),y1=Math.min(h,y+reach+1);
-        level=(sums[y1*(w+1)+x1]-sums[y0*(w+1)+x1]-sums[y1*(w+1)+x0]+sums[y0*(w+1)+x0])/((x1-x0)*(y1-y0))-(inverted?-4:4);
-      }
-      dark[y*w+x]=(light[y*w+x]<level?1:0)^inverted;
-    }
-    let text=qrFind(dark,w,h);
-    if(text!==null)return text;
-  }
-  return null;
-}
-// WIFI:T:WPA;S:name;P:password;; with \ before the characters it uses itself.
-function qrNetwork(text){
-  if(!/^WIFI:/i.test(text))return null;
-  let fields={},key='',value='',inValue=false;
-  for(let i=5;i<text.length;i++){
-    let c=text[i];
-    if(c==='\\'&&i+1<text.length){c=text[++i];if(inValue)value+=c;else key+=c;continue}
-    if(!inValue&&c===':'){inValue=true;continue}
-    if(c===';'){if(inValue)fields[key.toUpperCase()]=value;key='';value='';inValue=false;continue}
-    if(inValue)value+=c;else key+=c;
-  }
-  return fields.S?{ssid:fields.S,password:/^nopass$/i.test(fields.T||'')?'':fields.P||''}:null;
-}
-async function wifiFromQr(file){
-  toast(L('Leggo il codice QR...','Reading the QR code...'),{ms:30000});
-  await new Promise(done=>setTimeout(done,50));
-  let text=null;
-  try{
-    let bitmap=await createImageBitmap(file);
-    // Small first: quicker, and it smooths a photo's noise.
-    for(const longest of [1000,1800]){
-      let scale=Math.min(1,longest/Math.max(bitmap.width,bitmap.height)),w=Math.round(bitmap.width*scale),h=Math.round(bitmap.height*scale);
-      let canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
-      let ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);ctx.imageSmoothingQuality='high';ctx.drawImage(bitmap,0,0,w,h);
-      let rgba=ctx.getImageData(0,0,w,h).data,light=new Uint8Array(w*h);
-      for(let i=0;i<light.length;i++)light[i]=(rgba[i*4]*77+rgba[i*4+1]*150+rgba[i*4+2]*29)>>8;
-      text=qrDecode(light,w,h);
-      if(text!==null||scale===1)break;
-    }
-  }catch(e){toast(L('Non riesco ad aprire questa immagine.','This picture cannot be opened.'),{error:true});return}
-  if(text===null){toast(L('Nessun codice QR leggibile in questa immagine. Prova con uno screenshot, o con una foto più vicina e nitida.','No readable QR code in this picture. Try a screenshot, or a closer and sharper photo.'),{error:true});return}
-  let net=qrNetwork(text);
-  if(!net){toast(L('Questo codice QR non è di una rete Wi-Fi.','This QR code is not for a Wi-Fi network.'),{error:true});return}
-  hideToast();
-  wifiOpenJoin(net.ssid,true);
-  $('wifiPw').value=net.password;$('wifiPw').blur();
-  wifiSubmitJoin(net.ssid,net.password);
-}
-$('fileQr').addEventListener('change',e=>{let file=e.target.files[0];e.target.value='';if(file)wifiFromQr(file)});
 async function wifiForget(ssid){
   if(!await askConfirm(L('Dimenticare la rete?','Forget this network?'),L('«'+ssid+'» verrà tolta dalle reti salvate. Per riaverla servirà di nuovo la password.','"'+ssid+'" will be removed from the saved networks. Getting it back needs the password again.'),L('Dimentica','Forget')))return;
   try{await api('/api/networks/delete?ssid='+enc(ssid),{method:'POST'});setTimeout(wifiLoadSaved,400)}catch(e){fail(e)}
@@ -4419,7 +4157,7 @@ mod tests {
         assert!(page.contains("location.href='rustmix-browser:open'"));
         // So every picker has to go through the function that knows.
         assert!(!page.contains("onclick=\"document.getElementById('file"));
-        assert_eq!(page.matches("onclick=\"chooseFiles('file").count(), 6);
+        assert_eq!(page.matches("onclick=\"chooseFiles('file").count(), 5);
         assert!(page.contains("; wv\\)"));
     }
 

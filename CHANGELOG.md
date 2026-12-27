@@ -11,7 +11,6 @@
 - The small black square on the selected tile is gone: the thick border says it already.
 - **Wi-Fi page, uploads hold on.** A pause of 5 seconds used to end an upload with "The device does not answer"; now the device waits about 25 seconds and the page tries up to three times. An upload cut halfway is refused instead of being saved as a whole book, and a file the phone cannot read (still in a cloud) says so. Failed uploads are noted in `System/UPLOAD.LOG`, without the file's name.
 - **Choosing files from the phone's sign-in window goes on in the browser**: Android's window cannot choose files. On an iPhone the page says how to open Safari.
-- **A Wi-Fi network without typing its password**: the page's Wi-Fi tab reads the network's QR code from a picture, a screenshot of the one the phone shows or a photo of the router's label. The picture is read on the phone and never sent.
 - The upload boxes no longer list formats: a book or audiobook of another format is refused with the reason, before it is sent.
 - Fixed: after a light sleep, audio used before the standby stayed without its codec, whose power standby cuts, and the header kept the time and battery of the standby entry until something else redrew them.
 
